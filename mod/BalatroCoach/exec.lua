@@ -1,0 +1,204 @@
+-- Fail-closed 1-click move execution across Playing, Shop, BlindSelect, Pack, and RoundEval.
+local E = {}
+local PACK_KEYS = { "TAROT_PACK", "PLANET_PACK", "SPECTRAL_PACK", "STANDARD_PACK", "BUFFOON_PACK", "SMODS_BOOSTER_OPENED" }
+
+local function is_pack_state(G)
+  local st = G and G.STATES
+  if not st then return false end
+  for _, k in ipairs(PACK_KEYS) do if st[k] ~= nil and G.STATE == st[k] then return true end end
+  return false
+end
+
+function E.current_phase(G)
+  local st = G and G.STATES
+  if not st then return nil end
+  if G.STATE == st.SELECTING_HAND then return "Playing" end
+  if G.STATE == st.SHOP then return "Shop" end
+  if G.STATE == st.BLIND_SELECT then return "BlindSelect" end
+  if st.ROUND_EVAL ~= nil and G.STATE == st.ROUND_EVAL then return "RoundEval" end
+  return is_pack_state(G) and "Pack" or nil
+end
+
+local function is_pos_int(n) return type(n) == "number" and n >= 1 and n == math.floor(n) end
+local function is_face_down(c) return not c or c.facing == "back" or (c.ability and c.ability.wheel_flipped) end
+local function need_fn(F, name)
+  if type(F[name]) == "function" then return F[name] end
+  return nil, "G.FUNCS." .. name .. " unavailable"
+end
+
+local function check_card(area, slot, item_key, label)
+  if not is_pos_int(slot) then return nil, "invalid " .. label .. " slot" end
+  local card = area and area.cards and area.cards[slot]
+  if not card then return nil, label .. " slot out of range: " .. tostring(slot) end
+  if is_face_down(card) then return nil, "face-down " .. label .. " card" end
+  local key = card.config and card.config.center and card.config.center.key
+  if type(item_key) == "string" and #item_key > 0 and key ~= nil and key ~= item_key then
+    return nil, "item_key mismatch: expected " .. item_key .. ", got " .. tostring(key)
+  end
+  return card
+end
+
+local function check_hand_slots(G, slots)
+  if type(slots) ~= "table" or #slots == 0 then return nil, "missing or empty slots" end
+  local h = G.hand
+  if not h or type(h.cards) ~= "table" or type(h.unhighlight_all) ~= "function" or type(h.add_to_highlighted) ~= "function" then
+    return nil, "G.hand unavailable"
+  end
+  local seen, cards = {}, {}
+  for _, idx in ipairs(slots) do
+    if not is_pos_int(idx) then return nil, "invalid hand slot: " .. tostring(idx) end
+    if seen[idx] then return nil, "duplicate hand slot: " .. tostring(idx) end
+    seen[idx] = true
+    local card, err = check_card(h, idx, nil, "hand")
+    if not card then return nil, err end
+    cards[#cards + 1] = card
+  end
+  return cards
+end
+
+local function highlight_hand(G, cards)
+  if not cards then return end
+  G.hand:unhighlight_all()
+  for _, c in ipairs(cards) do G.hand:add_to_highlighted(c, true) end
+end
+
+local function blind_on_deck(G)
+  local g = G.GAME
+  if not g then return nil end
+  if type(g.blind_on_deck) == "string" and #g.blind_on_deck > 0 then return g.blind_on_deck end
+  local bs = g.round_resets and g.round_resets.blind_states
+  for _, k in ipairs({ "Small", "Big", "Boss" }) do if bs and bs[k] == "Select" then return k end end
+  return nil
+end
+
+local SIMPLE = {
+  Reroll = { "Shop", "reroll_shop" },
+  ["Next Round"] = { "Shop", "toggle_shop" },
+  ["Reroll Boss"] = { "BlindSelect", "reroll_boss" },
+  ["Skip Pack"] = { "Pack", "skip_booster" },
+}
+
+local function cash_out_ready(G)
+  if G.STATE_COMPLETE == false then return false, "round_eval still animating" end
+  if not G.round_eval then return false, "round_eval not ready" end
+  if G.round_eval.get_UIE_by_ID and G.round_eval:get_UIE_by_ID("cash_out_button") then
+    return true
+  end
+  local boxes = G.I and G.I.UIBOX
+  if type(boxes) == "table" then
+    for _, b in ipairs(boxes) do
+      if b and b.get_UIE_by_ID and b:get_UIE_by_ID("cash_out_button") then
+        return true
+      end
+    end
+  end
+  return false, "cash_out_button not ready"
+end
+
+local function plan_exec(G, choice, expected_phase)
+  if type(G) ~= "table" or not G.STATES or not G.FUNCS then return nil, "missing G/STATES/FUNCS" end
+  if G.CONTROLLER and G.CONTROLLER.locked then return nil, "controller locked" end
+  if type(choice) ~= "table" or type(choice.action) ~= "string" then return nil, "missing choice/action" end
+  local phase = E.current_phase(G)
+  if not phase then return nil, "unsupported game state" end
+  if expected_phase ~= nil and phase ~= expected_phase then
+    return nil, "phase mismatch: expected " .. tostring(expected_phase) .. ", got " .. phase
+  end
+  local act, F = choice.action, G.FUNCS
+  if act == "Cash Out" then
+    if phase ~= "RoundEval" then return nil, "Cash Out requires RoundEval" end
+    local ready, rerr = cash_out_ready(G)
+    if not ready then return nil, rerr end
+    local fn, err = need_fn(F, "cash_out")
+    if not fn then return nil, err end
+    return function() fn({ config = {} }) end
+  end
+  if SIMPLE[act] then
+    if phase ~= SIMPLE[act][1] then return nil, act .. " requires " .. SIMPLE[act][1] end
+    local fn, err = need_fn(F, SIMPLE[act][2])
+    return fn and function() fn(nil) end or nil, err
+  end
+  if act == "Play" or act == "Discard" then
+    if phase ~= "Playing" then return nil, act .. " requires Playing" end
+    local dl = G.GAME and G.GAME.current_round and G.GAME.current_round.discards_left
+    if act == "Discard" and type(dl) == "number" and dl <= 0 then return nil, "no discards left" end
+    local fn, err = need_fn(F, act == "Play" and "play_cards_from_highlighted" or "discard_cards_from_highlighted")
+    if not fn then return nil, err end
+    local cards, cerr = check_hand_slots(G, choice.slots)
+    if not cards then return nil, cerr end
+    return function() highlight_hand(G, cards); fn(nil) end
+  end
+  if act == "Use Consumable" or act == "Pick Pack" then
+    local ok = (act == "Use Consumable" and (phase == "Playing" or phase == "Shop")) or (act == "Pick Pack" and phase == "Pack")
+    if not ok then return nil, act .. " invalid in " .. phase end
+    local fn, err = need_fn(F, "use_card")
+    if not fn then return nil, err end
+    local card, cerr = check_card(act == "Use Consumable" and G.consumeables or G.pack_cards, choice.slot, choice.item_key, act)
+    if not card then return nil, cerr end
+    local targets, terr
+    if type(choice.target_slots) == "table" and #choice.target_slots > 0 then
+      targets, terr = check_hand_slots(G, choice.target_slots)
+      if not targets then return nil, terr end
+    end
+    return function() highlight_hand(G, targets); fn({ config = { ref_table = card } }) end
+  end
+  if act == "Sell Joker" or act == "Sell Consumable" then
+    if phase ~= "Playing" and phase ~= "Shop" then return nil, act .. " invalid in " .. phase end
+    local fn, err = need_fn(F, "sell_card")
+    if not fn then return nil, err end
+    local card, cerr = check_card(act == "Sell Joker" and G.jokers or G.consumeables, choice.slot, choice.item_key, act)
+    if not card then return nil, cerr end
+    if act == "Sell Joker" and card.ability and card.ability.eternal then return nil, "cannot sell eternal joker" end
+    return function() fn({ config = { ref_table = card } }) end
+  end
+  if act == "Buy" or act == "Buy & Use" or act == "Buy Voucher" or act == "Open Pack" then
+    if phase ~= "Shop" then return nil, act .. " requires Shop" end
+    local is_shop = (act == "Buy" or act == "Buy & Use")
+    local area = is_shop and G.shop_jokers or (act == "Buy Voucher" and G.shop_vouchers or G.shop_booster)
+    local fn, err = need_fn(F, is_shop and "buy_from_shop" or "use_card")
+    if not fn then return nil, err end
+    local card, cerr = check_card(area, choice.slot, choice.item_key, act)
+    if not card then return nil, cerr end
+    return function() fn({ config = { ref_table = card, id = (act == "Buy & Use") and "buy_and_use" or nil } }) end
+  end
+  if act == "Select Blind" or act == "Skip Blind" then
+    if phase ~= "BlindSelect" then return nil, act .. " requires BlindSelect" end
+    local fn, err = need_fn(F, act == "Select Blind" and "select_blind" or "skip_blind")
+    if not fn then return nil, err end
+    local deck = blind_on_deck(G)
+    if not deck then return nil, "no blind on deck" end
+    if act == "Skip Blind" and string.lower(deck) == "boss" then return nil, "cannot skip boss blind" end
+    local pane, rr, btn = G.blind_select_opts and G.blind_select_opts[string.lower(deck)], G.GAME.round_resets, nil
+    if act == "Select Blind" then
+      btn = pane and pane.get_UIE_by_ID and pane:get_UIE_by_ID("select_blind_button") or nil
+      local ref = not btn and rr and rr.blind_choices and G.P_BLINDS and G.P_BLINDS[rr.blind_choices[deck]]
+      btn = btn or (ref and { config = { ref_table = ref } } or nil)
+    else
+      if pane and pane.get_UIE_by_ID then
+        local te = pane:get_UIE_by_ID("tag_" .. deck)
+        btn = (te and te.children and te.children[2]) or pane:get_UIE_by_ID("tag_container")
+      end
+      local ref = not btn and rr and rr.blind_tags and rr.blind_tags[deck]
+      btn = btn or (ref and { config = { ref_table = ref } } or nil)
+    end
+    if not btn then return nil, act .. " button not found" end
+    return function() fn(btn) end
+  end
+
+  return nil, "unsupported action: " .. tostring(act)
+end
+
+function E.can_exec(G, choice, expected_phase)
+  local run, err = plan_exec(G, choice, expected_phase)
+  return run ~= nil, err
+end
+
+function E.execute(G, choice, expected_phase)
+  local run, err = plan_exec(G, choice, expected_phase)
+  if not run then return false, err end
+  local ok, rerr = pcall(run)
+  return ok, (not ok and ("exec failed: " .. tostring(rerr)) or nil)
+end
+
+E.is_pack_state = is_pack_state
+return E

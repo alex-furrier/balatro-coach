@@ -1,0 +1,515 @@
+local P=assert(SMODS.load_file("public.lua"))()
+local S=assert(SMODS.load_file("score.lua"))()
+local J=assert(SMODS.load_file("json.lua"))()
+local V=assert(SMODS.load_file("view.lua"))()
+local ok_e, E=pcall(function() return assert(SMODS.load_file("exec.lua"))() end)
+
+local default_cfg_ok, default_cfg=pcall(function() return assert(SMODS.load_file("config.lua"))() end)
+local defaults=(default_cfg_ok and type(default_cfg)=="table") and default_cfg or {
+  theme="balatro_arcade",
+  show_why=true,
+  auto_show=false,
+  opacity=2,
+  seen_help=false,
+  allow_exec=true,
+  autoplay_speed=2,
+}
+
+local mod=SMODS.current_mod
+local cfg=(mod and type(mod.config)=="table") and mod.config or {}
+if not V.THEMES[cfg.theme] then cfg.theme=defaults.theme end
+if cfg.show_why==nil then cfg.show_why=defaults.show_why end
+if cfg.auto_show==nil then cfg.auto_show=defaults.auto_show end
+if cfg.seen_help==nil then cfg.seen_help=defaults.seen_help and true or false end
+if cfg.allow_exec==nil then cfg.allow_exec=(defaults.allow_exec~=false) end
+if type(cfg.opacity)~="number" or cfg.opacity<1 or cfg.opacity>#V.OPACITIES then
+  cfg.opacity=defaults.opacity
+end
+if type(cfg.autoplay_speed)~="number" or cfg.autoplay_speed<1 or cfg.autoplay_speed>#V.AUTOPLAY_SPEEDS then
+  cfg.autoplay_speed=defaults.autoplay_speed or 2
+end
+cfg.autoplay_speed=math.floor(cfg.autoplay_speed)
+if mod then mod.config=cfg end
+
+local function save_cfg()
+  if mod and SMODS and type(SMODS.save_mod_config)=="function" then
+    pcall(SMODS.save_mod_config, mod)
+  end
+end
+
+local function theme_index(name)
+  for i,k in ipairs(V.THEME_ORDER) do
+    if k==name then return i end
+  end
+  return 1
+end
+
+local function ensure_funcs()
+  if G and G.FUNCS then
+    G.FUNCS.bcoach_cycle_theme=function(args)
+      local idx=(args and args.to_key) or 1
+      cfg.theme=V.THEME_ORDER[idx] or V.THEME_ORDER[1]
+      save_cfg()
+    end
+    G.FUNCS.bcoach_cycle_opacity=function(args)
+      local idx=(args and args.to_key) or 2
+      if idx>=1 and idx<=#V.OPACITIES then
+        cfg.opacity=idx
+        save_cfg()
+      end
+    end
+    G.FUNCS.bcoach_cycle_speed=function(args)
+      local idx=(args and args.to_key) or 2
+      if idx>=1 and idx<=#V.AUTOPLAY_SPEEDS then
+        cfg.autoplay_speed=idx
+        save_cfg()
+      end
+    end
+  end
+end
+ensure_funcs()
+
+if mod then
+  mod.config_tab=function()
+    ensure_funcs()
+    local UIT=G.UIT
+    return {
+      n=UIT.ROOT,
+      config={align="cm",padding=0.08,colour=G.C.BLACK,r=0.1,minw=7.2},
+      nodes={
+        {
+          n=UIT.R,
+          config={align="cm",padding=0.06},
+          nodes={
+            {
+              n=UIT.T,
+              config={text="Balatro Coach Settings (Click UI | C Toggle | E Move | A Auto | S Speed | Tab | T | H)",scale=0.34,colour=G.C.UI.TEXT_LIGHT},
+            },
+          },
+        },
+        create_option_cycle({
+          label="Overlay Theme",
+          scale=0.85,
+          w=4.4,
+          options=V.THEME_LABELS,
+          current_option=theme_index(cfg.theme),
+          opt_callback="bcoach_cycle_theme",
+          colour=G.C.BLUE,
+        }),
+        create_option_cycle({
+          label="Panel Opacity",
+          scale=0.85,
+          w=4.4,
+          options=V.OPACITY_LABELS,
+          current_option=cfg.opacity,
+          opt_callback="bcoach_cycle_opacity",
+          colour=G.C.ORANGE,
+        }),
+        create_option_cycle({
+          label="Autoplay Speed",
+          scale=0.85,
+          w=4.4,
+          options=V.AUTOPLAY_NAMES,
+          current_option=cfg.autoplay_speed,
+          opt_callback="bcoach_cycle_speed",
+          colour=G.C.GREEN,
+        }),
+        create_toggle({
+          label="Show Grounded Why TL;DR",
+          ref_table=cfg,
+          ref_value="show_why",
+          callback=save_cfg,
+        }),
+        create_toggle({
+          label="Auto-Show Panel on Run Start",
+          ref_table=cfg,
+          ref_value="auto_show",
+          callback=save_cfg,
+        }),
+        create_toggle({
+          label="Controls Help Shown",
+          ref_table=cfg,
+          ref_value="seen_help",
+          callback=save_cfg,
+        }),
+        create_toggle({
+          label="Enable 1-Click Do Move (E)",
+          ref_table=cfg,
+          ref_value="allow_exec",
+          callback=save_cfg,
+        }),
+      },
+    }
+  end
+end
+
+local visible=cfg.auto_show and true or false
+local detail=false
+local user_toggled_run=false
+local show_help=false
+local help_auto_opened=false
+local last_payload, last_response, panel, pending_since
+local last_ui, last_phase
+local autoplay=false
+local auto_ready_at=nil
+local auto_last_sig=nil
+local PENDING_GRACE=0.45
+
+local function make_draw_cfg()
+  return {
+    theme=cfg.theme,
+    show_why=cfg.show_why,
+    auto_show=cfg.auto_show,
+    opacity=cfg.opacity,
+    seen_help=cfg.seen_help,
+    allow_exec=cfg.allow_exec,
+    autoplay_speed=cfg.autoplay_speed,
+    autoplay_active=autoplay,
+  }
+end
+
+local function reset_state()
+  last_payload=nil; last_response=nil; panel=nil; pending_since=nil
+end
+
+local function pause_autoplay(reason)
+  if autoplay then
+    autoplay=false
+    auto_ready_at=nil
+    auto_last_sig=nil
+    if reason then sendInfoMessage(reason, "COACH") end
+  else
+    auto_ready_at=nil
+    auto_last_sig=nil
+  end
+end
+
+local function supported_phase()
+  local in_playing = G and G.STATES and G.STATE==G.STATES.SELECTING_HAND
+  local in_shop = G and G.STATES and G.STATE==G.STATES.SHOP
+  local in_blind_select = G and G.STATES and G.STATE==G.STATES.BLIND_SELECT
+  local in_pack = P.is_pack_state(G)
+  local in_round_eval = G and G.STATES and G.STATES.ROUND_EVAL~=nil and G.STATE==G.STATES.ROUND_EVAL
+  if in_shop then return "Shop" end
+  if in_blind_select then return "BlindSelect" end
+  if in_pack then return "Pack" end
+  if in_round_eval then return "RoundEval" end
+  if in_playing then return "Playing" end
+  return nil
+end
+
+local function do_exec(current_phase)
+  if not (ok_e and E and type(E.execute)=="function" and cfg.allow_exec~=false) then
+    return false
+  end
+  local choice
+  if current_phase=="RoundEval" then
+    choice={action="Cash Out"}
+  else
+    if not (panel and panel.exec_choice and last_payload) then return false end
+    local cur=P.snapshot(G)
+    if not cur or J.encode(cur)~=last_payload then return false end
+    choice=panel.exec_choice
+  end
+  local call_ok, ok, err=pcall(E.execute, G, choice, current_phase)
+  if not call_ok then
+    sendInfoMessage("Coach Do Move skipped: "..tostring(ok), "COACH")
+    return false
+  end
+  if ok then
+    reset_state()
+    return true
+  else
+    sendInfoMessage("Coach Do Move skipped: "..tostring(err), "COACH")
+    return false
+  end
+end
+
+local function status()
+  local p=P.snapshot(G)
+  if not p then reset_state(); return end
+  local json=J.encode(p)
+  local raw=love.filesystem.read("BalatroCoach/policy_hint.json")
+  local now=love.timer.getTime()
+  if json==last_payload and raw==last_response then
+    if not (pending_since and (now-pending_since)>=PENDING_GRACE) then return end
+  end
+  local policy
+  if raw and #raw<262144 then
+    local ok,r=pcall(J.decode,raw)
+    if ok and type(r)=="table" and r.request==json then policy=r end
+  end
+  if json~=last_payload then
+    love.filesystem.createDirectory("BalatroCoach")
+    love.filesystem.write("BalatroCoach/public_hand.json",json)
+    pending_since=policy and nil or now
+  elseif policy then
+    pending_since=nil
+  end
+  if policy then
+    local best=(p.phase=="Playing") and S.best(p) or nil
+    panel=V.model(p,best,detail,policy)
+  elseif pending_since and (now-pending_since)<PENDING_GRACE then
+    -- Suppress stale hints and fallback flicker while awaiting matching policy_hint.json.
+    panel=nil
+  else
+    pending_since=nil
+    local best=(p.phase=="Playing") and S.best(p) or nil
+    panel=V.model(p,best,detail,nil)
+  end
+  last_payload=json; last_response=raw
+end
+
+local last_key_t={f7=0,f8=0,f9=0,f10=0,c=0,e=0,a=0,s=0,tab=0,t=0,h=0}
+local function debounced(k)
+  local now=(love and love.timer and love.timer.getTime) and love.timer.getTime() or 0
+  if now>0 and (now-(last_key_t[k] or 0))<0.35 then return true end
+  last_key_t[k]=now
+  return false
+end
+
+local function dismiss_help()
+  if show_help then
+    show_help=false
+    cfg.seen_help=true
+    save_cfg()
+  end
+end
+
+local function action_help()
+  if show_help then
+    dismiss_help()
+  else
+    show_help=true
+  end
+end
+
+local function action_toggle()
+  dismiss_help()
+  visible=not visible
+  user_toggled_run=true
+  reset_state()
+end
+
+local function action_detail()
+  dismiss_help()
+  visible=true
+  user_toggled_run=true
+  detail=not detail
+  reset_state()
+end
+
+local function action_theme()
+  cfg.theme=V.next_theme(cfg.theme)
+  save_cfg()
+  sendInfoMessage("Balatro Coach theme: "..tostring(cfg.theme),"COACH")
+end
+
+local function action_autoplay()
+  if autoplay then
+    pause_autoplay("Coach Autoplay PAUSED")
+  else
+    dismiss_help()
+    visible=true
+    user_toggled_run=true
+    autoplay=true
+    local now=(love and love.timer and love.timer.getTime) and love.timer.getTime() or 0
+    auto_last_sig=nil
+    auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
+    sendInfoMessage("Coach Autoplay ON ("..(V.AUTOPLAY_NAMES[cfg.autoplay_speed] or "Normal (1.2s)")..")","COACH")
+  end
+end
+
+local function action_speed()
+  cfg.autoplay_speed=(cfg.autoplay_speed % #V.AUTOPLAY_SPEEDS)+1
+  save_cfg()
+  auto_ready_at=nil
+  auto_last_sig=nil
+  sendInfoMessage("Coach Autoplay speed: "..(V.AUTOPLAY_NAMES[cfg.autoplay_speed] or "1.2s"),"COACH")
+end
+
+local function can_use_easy_key()
+  if not supported_phase() then return false end
+  if G and G.CONTROLLER and G.CONTROLLER.text_input_hook then return false end
+  return true
+end
+
+SMODS.Keybind{key_pressed="f7",action=function()
+  if debounced("f7") then return end
+  action_help()
+end}
+SMODS.Keybind{key_pressed="f8",action=function()
+  if debounced("f8") then return end
+  action_toggle()
+end}
+SMODS.Keybind{key_pressed="f9",action=function()
+  if debounced("f9") then return end
+  action_detail()
+end}
+SMODS.Keybind{key_pressed="f10",action=function()
+  if debounced("f10") then return end
+  action_theme()
+end}
+
+SMODS.Keybind{key_pressed="c",action=function()
+  if not can_use_easy_key() or debounced("c") then return end
+  action_toggle()
+end}
+SMODS.Keybind{key_pressed="e",action=function()
+  if not can_use_easy_key() or debounced("e") then return end
+  do_exec(last_phase or supported_phase())
+end}
+SMODS.Keybind{key_pressed="tab",action=function()
+  if not can_use_easy_key() or debounced("tab") then return end
+  action_detail()
+end}
+SMODS.Keybind{key_pressed="t",action=function()
+  if not can_use_easy_key() or debounced("t") then return end
+  action_theme()
+end}
+SMODS.Keybind{key_pressed="h",action=function()
+  if not can_use_easy_key() or debounced("h") then return end
+  action_help()
+end}
+SMODS.Keybind{key_pressed="a",action=function()
+  if not can_use_easy_key() or debounced("a") then return end
+  action_autoplay()
+end}
+SMODS.Keybind{key_pressed="s",action=function()
+  if not can_use_easy_key() or debounced("s") then return end
+  action_speed()
+end}
+SMODS.Keybind{key_pressed="space",action=function()
+  if not autoplay then return end
+  if G and G.CONTROLLER and G.CONTROLLER.text_input_hook then return end
+  pause_autoplay("Coach Autoplay paused")
+end}
+SMODS.Keybind{key_pressed="escape",action=function()
+  if not autoplay then return end
+  if G and G.CONTROLLER and G.CONTROLLER.text_input_hook then return end
+  pause_autoplay("Coach Autoplay paused")
+end}
+
+local orig_mousepressed=love.mousepressed
+love.mousepressed=function(x, y, button, ...)
+  local phase=supported_phase()
+  if phase and button==1 and last_ui then
+    local hit=V.hit_test and V.hit_test(last_ui.hitboxes, x, y)
+    if hit=="toggle" then
+      action_toggle()
+    elseif hit=="detail" then
+      action_detail()
+    elseif hit=="theme" then
+      action_theme()
+    elseif hit=="help" then
+      action_help()
+    elseif hit=="exec" then
+      do_exec(last_phase or phase)
+    elseif hit=="auto" then
+      action_autoplay()
+    elseif hit=="speed" then
+      action_speed()
+    end
+    if hit or (V.contains_rect and last_ui.panel_rect and V.contains_rect(last_ui.panel_rect, x, y)) then
+      return
+    end
+  end
+  if orig_mousepressed then return orig_mousepressed(x, y, button, ...) end
+end
+
+local function draw_ui(model, hover_id)
+  local gr=love.graphics
+  gr.push("all")
+  local ok, ui=pcall(function()
+    gr.origin()
+    gr.setCanvas()
+    return V.draw(gr, model, make_draw_cfg(), hover_id)
+  end)
+  gr.pop()
+  last_ui=ok and ui or nil
+end
+
+local draw=love.draw
+local next_update=0
+love.draw=function(...)
+  draw(...)
+  -- Reset auto-show gate and autoplay when returning outside a run (e.g. main menu / game over).
+  local in_run = G and G.STAGES and G.STAGE==G.STAGES.RUN
+  local leaving_run = G and G.STATES and (G.STATE==G.STATES.GAME_OVER or G.STATE==G.STATES.MENU)
+  if not in_run or leaving_run then
+    pause_autoplay(nil)
+  end
+  if not in_run then
+    help_auto_opened=false
+    show_help=false
+    if user_toggled_run or (not cfg.auto_show and visible) then
+      user_toggled_run=false
+      visible=cfg.auto_show and true or false
+    end
+  elseif cfg.auto_show and not user_toggled_run and not visible then
+    visible=true
+  end
+  -- Never show stale advice after leaving supported screens (Playing, Shop, BlindSelect, Pack, RoundEval).
+  local phase=supported_phase()
+  if not phase then
+    last_ui=nil; last_phase=nil; auto_ready_at=nil; auto_last_sig=nil; reset_state(); return
+  end
+  last_phase=phase
+  local hover_id=nil
+  if last_ui and last_ui.hitboxes and V.hit_test and love and love.mouse and love.mouse.getPosition then
+    local mx, my=love.mouse.getPosition()
+    hover_id=V.hit_test(last_ui.hitboxes, mx, my)
+  end
+  if not cfg.seen_help and not help_auto_opened then
+    show_help=true
+    help_auto_opened=true
+  end
+  if show_help then
+    draw_ui(V.help(cfg), hover_id)
+    return
+  end
+  if not visible then
+    draw_ui(V.cue(phase), hover_id)
+    return
+  end
+  local now=love.timer.getTime()
+  if phase=="RoundEval" then
+    draw_ui(V.cash_out(make_draw_cfg()), hover_id)
+    local can_co = ok_e and E and type(E.can_exec)=="function" and E.can_exec(G, {action="Cash Out"}, "RoundEval")
+    if autoplay and cfg.allow_exec~=false and can_co then
+      local sig="RoundEval"
+      if sig~=auto_last_sig or not auto_ready_at then
+        auto_last_sig=sig
+        auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
+      elseif now>=auto_ready_at then
+        do_exec("RoundEval")
+        auto_ready_at=nil; auto_last_sig=nil
+      end
+    else
+      auto_ready_at=nil; auto_last_sig=nil
+    end
+    return
+  end
+  if last_payload==nil or now>=next_update then
+    local ok=pcall(status); if not ok then reset_state() end
+    next_update=now+(pending_since and 0.04 or 0.125)
+  end
+  if not panel then last_ui=nil; return end
+  draw_ui(panel, hover_id)
+  if autoplay and cfg.allow_exec~=false and not (G and G.CONTROLLER and G.CONTROLLER.locked) then
+    if panel.mode=="unsupported" or panel.mode=="fallback" or panel.mode=="unavailable" or panel.mode=="hint" then
+      pause_autoplay("Coach Autoplay paused (abstained/unsupported)")
+    elseif (panel.mode=="policy" or panel.mode=="shop_policy" or panel.mode=="blind_select_policy" or panel.mode=="pack_policy")
+        and panel.exec_choice and not pending_since and last_payload then
+      local sig=last_payload
+      if sig~=auto_last_sig or not auto_ready_at then
+        auto_last_sig=sig
+        auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
+      elseif now>=auto_ready_at then
+        do_exec(phase)
+        auto_ready_at=nil; auto_last_sig=nil
+      end
+    end
+  end
+end
+sendInfoMessage("Balatro Coach loaded; Click UI or C toggle, E Do Move, A Auto, S Speed, Tab details, T theme, H help (F7-F10; "..tostring(cfg.theme)..")","COACH")
