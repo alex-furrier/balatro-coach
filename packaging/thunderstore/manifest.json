@@ -3,5 +3,8 @@
   "version_number": "0.0.1",
   "website_url": "https://github.com/alex-furrier/balatro-coach",
   "description": "Standalone local AI strategy coach for Balatro powered by SP320M ONNX and Steamodded.",
-  "dependencies": []
+  "dependencies": [
+    "Thunderstore-lovely-0.9.0",
+    "Steamodded-Steamodded-26.1002.0"
+  ]
 }

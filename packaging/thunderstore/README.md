@@ -6,15 +6,14 @@ Standalone local AI strategy coach for Balatro powered by an SP320M ONNX policy 
 
 - **4-phase coaching**: live recommendations for Playing, Shop, Blind Select, Pack Selection, and Round Eval (Cash Out).
 - **1-click execution**: press `E` (or click **Do Move**) to apply the top recommended action safely.
-- **Autoplay**: optional hands-free play with adjustable speed toggle.
-- **3 Balatro-native themes**: toggle themes with `T`; press `C` to show/hide, `Tab` for details, and `H` for help.
+- **Autoplay**: optional hands-free play (`A` to toggle, `S` to cycle speed; defaults to `1.2s`).
+- **Clean Balatro-native HUD**: clickable controls, `C` to show/hide, `Tab` for details, and `?` or `H` for help.
 
-## 2-Step Install
+## 1-Click Install
 
-1. Install **Steamodded** and this self-contained mod package (includes the native Windows/Steam Deck AI engine and `balatro-coach-SP320M.onnx` weights).
-2. Ensure `BalatroCoach/` is in your Balatro `Mods/` folder and launch Balatro normally from Steam.
+Install via **r2modman** or **Gale** from Thunderstore — **Lovely** and **Steamodded** are declared as dependencies and installed automatically. This cross-platform bundle includes native libraries for Windows (`x64`), Steam Deck / Linux (`x64`), and macOS (`arm64`) plus the shared `balatro-coach-SP320M.onnx` weights.
 
-For macOS (Apple Silicon) or native Linux builds, download the single OS `.zip` from [GitHub Releases](https://github.com/alex-furrier/balatro-coach/releases).
+For standalone OS `.zip` bundles or the 1-line macOS installer, see [GitHub Releases](https://github.com/alex-furrier/balatro-coach/releases).
 
 ## Attribution
 
