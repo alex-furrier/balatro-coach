@@ -132,6 +132,7 @@ local show_help=false
 local help_auto_opened=false
 local last_payload, last_snapshot, last_response, last_native_raw, panel, pending_since
 local last_policy_status, engine_offline = nil, false
+local last_issue_log_key = nil
 local last_ui, last_phase
 local next_update=0
 local autoplay=false
@@ -324,10 +325,16 @@ local function status()
   if json==last_payload and raw==last_response then
     if not (pending_since and (now-pending_since)>=PENDING_GRACE) then return end
   end
-  local policy
+  local policy, native_err_reason
   if raw and #raw<262144 then
     local ok,r=pcall(J.decode,raw)
-    if ok and type(r)=="table" and r.request==json then policy=r end
+    if ok and type(r)=="table" then
+      if r.request==json then
+        policy=r
+      elseif r.status=="error" then
+        native_err_reason=tostring(r.reason or "unknown native error")
+      end
+    end
   end
   if json~=last_payload then
     if use_native then
@@ -340,12 +347,36 @@ local function status()
   elseif policy then
     pending_since=nil
   end
+  local function log_policy_issue(kind, reason)
+    local sk=(ok_e and E and type(E.step_key)=="function") and E.step_key(p, p.phase) or tostring(p.phase)
+    local msg=tostring(reason or "unknown")
+    local key=sk.."|"..kind.."|"..msg
+    if key~=last_issue_log_key then
+      last_issue_log_key=key
+      sendInfoMessage("Policy "..kind.." ("..tostring(p.phase).."): "..msg, "COACH")
+      if e2e and e2e.started and not e2e.exiting then
+        e2e_log({event="policy_issue", kind=kind, phase=p.phase, reason=msg})
+      end
+    end
+  end
   if policy then
     last_policy_status=policy.status
     engine_offline=(policy.status=="error")
+    if policy.status=="unsupported" or policy.status=="error" then
+      log_policy_issue(policy.status=="unsupported" and "abstain" or "error", policy.reason)
+    else
+      last_issue_log_key=nil
+    end
     local best=(p.phase=="Playing") and S.best(p) or nil
     local show_detail=detail or (visible and policy.status=="unsupported")
     panel=V.model(p,best,show_detail,policy)
+  elseif native_err_reason then
+    pending_since=nil
+    last_policy_status="error"
+    engine_offline=true
+    log_policy_issue("error", native_err_reason)
+    local best=(p.phase=="Playing") and S.best(p) or nil
+    panel=V.model(p,best,detail,nil)
   elseif pending_since and (now-pending_since)<PENDING_GRACE then
     -- Suppress stale hints and fallback flicker while awaiting matching policy_hint.json.
     last_policy_status=nil
@@ -593,7 +624,7 @@ love.draw=function(...)
   -- Never show stale advice after leaving supported screens (Playing, Shop, BlindSelect, Pack, RoundEval).
   local phase=supported_phase()
   if not phase then
-    last_ui=nil; last_phase=nil; auto_ready_at=nil; auto_last_sig=nil
+    last_ui=nil; last_phase=nil; auto_ready_at=nil; auto_last_sig=nil; last_issue_log_key=nil
     if auto_watchdog then auto_watchdog:reset() end
     reset_state(); return
   end
