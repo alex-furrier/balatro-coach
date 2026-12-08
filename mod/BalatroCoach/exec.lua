@@ -78,21 +78,38 @@ local SIMPLE = {
   ["Skip Pack"] = { "Pack", "skip_booster" },
 }
 
-local function cash_out_ready(G)
-  if G.STATE_COMPLETE == false then return false, "round_eval still animating" end
-  if not G.round_eval then return false, "round_eval not ready" end
-  if G.round_eval.get_UIE_by_ID and G.round_eval:get_UIE_by_ID("cash_out_button") then
-    return true
+local function is_cash_out_btn_active(btn)
+  return btn ~= nil and (type(btn.config) ~= "table" or btn.config.button ~= nil)
+end
+
+local function find_cash_out_button(G)
+  local disabled_btn = nil
+  if G.round_eval and G.round_eval.get_UIE_by_ID then
+    local btn = G.round_eval:get_UIE_by_ID("cash_out_button")
+    if is_cash_out_btn_active(btn) then return btn, true end
+    if btn then disabled_btn = btn end
   end
   local boxes = G.I and G.I.UIBOX
   if type(boxes) == "table" then
-    for _, b in ipairs(boxes) do
-      if b and b.get_UIE_by_ID and b:get_UIE_by_ID("cash_out_button") then
-        return true
+    for i = #boxes, 1, -1 do
+      local b = boxes[i]
+      if b and b.get_UIE_by_ID then
+        local btn = b:get_UIE_by_ID("cash_out_button")
+        if is_cash_out_btn_active(btn) then return btn, true end
+        if btn and not disabled_btn then disabled_btn = btn end
       end
     end
   end
-  return false, "cash_out_button not ready"
+  return disabled_btn, false
+end
+
+local function cash_out_ready(G)
+  if G.STATE_COMPLETE == false then return nil, "round_eval still animating" end
+  if not G.round_eval then return nil, "round_eval not ready" end
+  local btn, active = find_cash_out_button(G)
+  if not btn then return nil, "cash_out_button not ready" end
+  if not active then return nil, "cash_out already triggered" end
+  return btn, nil
 end
 
 local function plan_exec(G, choice, expected_phase)
@@ -107,11 +124,15 @@ local function plan_exec(G, choice, expected_phase)
   local act, F = choice.action, G.FUNCS
   if act == "Cash Out" then
     if phase ~= "RoundEval" then return nil, "Cash Out requires RoundEval" end
-    local ready, rerr = cash_out_ready(G)
-    if not ready then return nil, rerr end
+    local btn, rerr = cash_out_ready(G)
+    if not btn then return nil, rerr end
     local fn, err = need_fn(F, "cash_out")
     if not fn then return nil, err end
-    return function() fn({ config = {} }) end
+    return function()
+      if type(btn.config) ~= "table" then btn.config = {} end
+      fn(btn)
+      btn.config.button = nil
+    end
   end
   if SIMPLE[act] then
     if phase ~= SIMPLE[act][1] then return nil, act .. " requires " .. SIMPLE[act][1] end
@@ -171,6 +192,7 @@ local function plan_exec(G, choice, expected_phase)
     local card = cards[from_idx]
     if not card then return nil, "Move Joker card missing at " .. tostring(from_idx) end
     if card.pinned then return nil, "cannot move pinned joker" end
+    if cards[to_idx] and cards[to_idx].pinned then return nil, "cannot move onto pinned joker" end
     local key = card.config and card.config.center and card.config.center.key
     if type(choice.item_key) == "string" and #choice.item_key > 0 and key ~= nil and key ~= choice.item_key then
       return nil, "item_key mismatch: expected " .. choice.item_key .. ", got " .. tostring(key)
@@ -264,17 +286,87 @@ E.SUPPORTED_ACTIONS = {
   "Cash Out",
 }
 
-function E.new_watchdog(max_same_attempts)
+function E.step_key(p, phase)
+  local ph = tostring(phase or (type(p) == "table" and p.phase) or "")
+  if type(p) ~= "table" then return ph end
+  return table.concat({
+    ph,
+    tostring(p.ante or ""),
+    tostring(p.round or ""),
+    tostring(p.hands_left or ""),
+    tostring(p.discards_left or ""),
+    tostring(p.money or ""),
+    tostring(p.chips or ""),
+    tostring(p.pack_choices_left or ""),
+  }, "|")
+end
+
+function E.new_watchdog(max_same_attempts, max_consec_moves)
   local limit = (type(max_same_attempts) == "number" and max_same_attempts >= 1) and math.floor(max_same_attempts) or 3
-  local wd = { last_sig = nil, same_count = 0, limit = limit }
+  local move_limit = (type(max_consec_moves) == "number" and max_consec_moves >= 1) and math.floor(max_consec_moves) or 2
+  local wd = {
+    last_sig = nil,
+    same_count = 0,
+    limit = limit,
+    move_limit = move_limit,
+    step_key = nil,
+    seen_sigs = {},
+    seen_order = {},
+    consec_moves = 0,
+  }
+  local function clear_step_history(self, sk)
+    self.step_key = sk
+    self.seen_sigs = {}
+    self.seen_order = {}
+    self.consec_moves = 0
+  end
+  local function record_seen(self, sig)
+    if sig == nil or self.seen_sigs[sig] then return end
+    self.seen_sigs[sig] = true
+    self.seen_order[#self.seen_order + 1] = sig
+    if #self.seen_order > 16 then
+      local old = table.remove(self.seen_order, 1)
+      if old ~= nil then self.seen_sigs[old] = nil end
+    end
+  end
   function wd:reset()
     self.last_sig = nil
     self.same_count = 0
+    clear_step_history(self, nil)
   end
-  function wd:on_attempt(sig, ok, err)
+  function wd:choose_move(G, phase, sig, step_key, choices)
+    if step_key ~= nil and step_key ~= self.step_key then
+      clear_step_history(self, step_key)
+    end
+    local primary = type(choices) == "table" and choices[1] or nil
+    if not primary then return nil, "no executable move", false end
+    local revisited = (sig ~= nil and self.seen_sigs[sig] == true)
+    local is_move = (primary.action == "Move Joker")
+    local move_loop = is_move and (self.consec_moves >= self.move_limit or revisited)
+    local state_cycle = (not is_move) and revisited and (sig ~= self.last_sig)
+    if move_loop then
+      for i = 1, #choices do
+        local alt = choices[i]
+        if type(alt) == "table" and alt.action ~= "Move Joker" and E.can_exec(G, alt, phase) then
+          return alt, nil, true
+        end
+      end
+      self:reset()
+      return nil, "Auto paused: move loop detected", false
+    end
+    if state_cycle then
+      self:reset()
+      return nil, "Auto paused: state cycle detected", false
+    end
+    return primary, nil, false
+  end
+  function wd:on_attempt(sig, ok, err, action, step_key, broke_cycle)
     if not ok then
       self:reset()
       return true, "Auto paused: " .. tostring(err or "action failed")
+    end
+    if step_key ~= nil and step_key ~= self.step_key then
+      clear_step_history(self, step_key)
     end
     if sig ~= nil and sig == self.last_sig then
       self.same_count = self.same_count + 1
@@ -285,6 +377,25 @@ function E.new_watchdog(max_same_attempts)
     if self.same_count >= self.limit then
       self:reset()
       return true, "Auto paused: state did not advance after " .. tostring(self.limit) .. " attempts"
+    end
+    if broke_cycle then
+      -- Cycle-breaking alternative was intentionally chosen from a revisited state;
+      -- clear cycle history so the move can advance the game cleanly.
+      clear_step_history(self, step_key ~= nil and step_key or self.step_key)
+      return false, nil
+    end
+    if sig ~= nil and self.seen_sigs[sig] and self.same_count == 1 then
+      self:reset()
+      if action == "Move Joker" then
+        return true, "Auto paused: move loop detected"
+      end
+      return true, "Auto paused: state cycle detected"
+    end
+    record_seen(self, sig)
+    if action == "Move Joker" then
+      self.consec_moves = self.consec_moves + 1
+    else
+      self.consec_moves = 0
     end
     return false, nil
   end

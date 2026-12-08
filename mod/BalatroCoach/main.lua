@@ -130,15 +130,75 @@ local detail=false
 local user_toggled_run=false
 local show_help=false
 local help_auto_opened=false
-local last_payload, last_response, last_native_raw, panel, pending_since
+local last_payload, last_snapshot, last_response, last_native_raw, panel, pending_since
 local last_policy_status, engine_offline = nil, false
 local last_ui, last_phase
 local next_update=0
 local autoplay=false
 local auto_ready_at=nil
 local auto_last_sig=nil
-local auto_watchdog=(ok_e and E and type(E.new_watchdog)=="function") and E.new_watchdog(3) or nil
+local auto_watchdog=(ok_e and E and type(E.new_watchdog)=="function") and E.new_watchdog(3, 2) or nil
 local PENDING_GRACE=0.45
+
+-- Opt-in live E2E autopilot harness (100% inert unless BALATRO_COACH_E2E_AUTOPILOT=1).
+local e2e=nil
+if os and type(os.getenv)=="function" and os.getenv("BALATRO_COACH_E2E_AUTOPILOT")=="1" then
+  local max_moves=tonumber(os.getenv("BALATRO_COACH_E2E_MAX_MOVES")) or 35
+  local seed=os.getenv("BALATRO_COACH_E2E_SEED")
+  if type(seed)~="string" or #seed==0 then seed="COACHE2E" end
+  local log_path=os.getenv("BALATRO_COACH_E2E_LOG")
+  e2e={
+    enabled=true,
+    started=false,
+    entered_run=false,
+    exiting=false,
+    start_at=nil,
+    last_progress_at=nil,
+    moves=0,
+    max_moves=math.max(1, math.floor(max_moves)),
+    seed=seed,
+    log_path=(type(log_path)=="string" and #log_path>0) and log_path or nil,
+    last_phase=nil,
+  }
+  cfg.autoplay_speed=1
+  cfg.allow_exec=true
+  cfg.seen_help=true
+  show_help=false
+end
+
+local function e2e_log(tbl)
+  if not e2e then return end
+  tbl.t=(love and love.timer and love.timer.getTime) and math.floor(love.timer.getTime()*1000)/1000 or 0
+  local ok_j, line=pcall(J.encode, tbl)
+  if not ok_j or type(line)~="string" then return end
+  if e2e.log_path then
+    local f=io.open(e2e.log_path, "a")
+    if f then
+      f:write(line.."\n")
+      f:flush()
+      f:close()
+    end
+  end
+  sendInfoMessage("E2E :: "..line, "COACH")
+end
+
+local function e2e_finish(code, reason)
+  if not e2e or e2e.exiting then return end
+  e2e.exiting=true
+  e2e_log({event="exit", code=code, reason=tostring(reason or ""), moves=e2e.moves})
+  if love and love.event and type(love.event.quit)=="function" then
+    love.event.quit(code)
+  end
+end
+
+if e2e then
+  local orig_err=love.errorhandler or love.errhand
+  love.errorhandler=function(msg)
+    e2e_log({event="lua_error", error=tostring(msg)})
+    e2e_finish(1, "lua_error")
+    if orig_err then return orig_err(msg) end
+  end
+end
 
 local function make_draw_cfg()
   return {
@@ -154,7 +214,7 @@ local function make_draw_cfg()
 end
 
 local function reset_state()
-  last_payload=nil; last_response=nil; panel=nil; pending_since=nil
+  last_payload=nil; last_snapshot=nil; last_response=nil; panel=nil; pending_since=nil
   last_policy_status=nil; engine_offline=false
 end
 
@@ -165,6 +225,10 @@ local function pause_autoplay(reason)
     auto_ready_at=nil
     auto_last_sig=nil
     if reason then sendInfoMessage(reason, "COACH") end
+    if e2e and e2e.started and not e2e.exiting and reason then
+      e2e_log({event="watchdog_pause", reason=tostring(reason)})
+      e2e_finish(1, reason)
+    end
   else
     auto_ready_at=nil
     auto_last_sig=nil
@@ -185,25 +249,56 @@ local function supported_phase()
   return nil
 end
 
-local function do_exec(current_phase)
+local function do_exec(current_phase, override_choice, log_auto, broke_cycle)
   if not (ok_e and E and type(E.execute)=="function" and cfg.allow_exec~=false) then
     return false, "exec disabled"
   end
   local choice
-  if current_phase=="RoundEval" then
-    choice={action="Cash Out"}
+  if override_choice then
+    if current_phase~="RoundEval" then
+      if not last_payload then return false, "no executable move" end
+      local cur=P.snapshot(G)
+      if not cur or J.encode(cur)~=last_payload then return false, "stale state" end
+    end
+    choice=override_choice
+  elseif current_phase=="RoundEval" then
+    choice={action="Cash Out",label="Cash Out"}
   else
     if not (panel and panel.exec_choice and last_payload) then return false, "no executable move" end
     local cur=P.snapshot(G)
     if not cur or J.encode(cur)~=last_payload then return false, "stale state" end
     choice=panel.exec_choice
   end
+  local label=tostring(choice.label or choice.action or "")
   local call_ok, ok, err=pcall(E.execute, G, choice, current_phase)
   if not call_ok then
     sendInfoMessage("Coach Do Move skipped: "..tostring(ok), "COACH")
     return false, tostring(ok)
   end
   if ok then
+    if log_auto then
+      local suffix=broke_cycle and " [cycle-break]" or ""
+      sendInfoMessage("Auto move: "..tostring(current_phase).." -> "..tostring(choice.action).." ("..label..")"..suffix, "COACH")
+      if e2e and e2e.started and not e2e.exiting then
+        e2e.moves=e2e.moves+1
+        e2e.last_progress_at=(love and love.timer and love.timer.getTime) and love.timer.getTime() or e2e.last_progress_at
+        local rr=G and G.GAME and G.GAME.round_resets
+        e2e_log({
+          event="move",
+          idx=e2e.moves,
+          phase=current_phase,
+          action=choice.action,
+          label=label,
+          broke_cycle=broke_cycle and true or false,
+          ante=rr and rr.ante or nil,
+          round=G and G.GAME and G.GAME.round or nil,
+          money=G and G.GAME and G.GAME.dollars or nil,
+        })
+        if e2e.moves>=e2e.max_moves then
+          e2e_finish(0, "max_moves_reached")
+        end
+      end
+    end
     reset_state()
     return true, nil
   else
@@ -263,7 +358,7 @@ local function status()
     local best=(p.phase=="Playing") and S.best(p) or nil
     panel=V.model(p,best,detail,nil)
   end
-  last_payload=json; last_response=raw
+  last_payload=json; last_snapshot=p; last_response=raw
 end
 
 local last_key_t={f7=0,f8=0,f9=0,c=0,e=0,a=0,s=0,tab=0,h=0,help_q=0}
@@ -439,6 +534,49 @@ love.draw=function(...)
   -- Reset auto-show gate and autoplay when returning outside a run (e.g. main menu / game over).
   local in_run = G and G.STAGES and G.STAGE==G.STAGES.RUN
   local leaving_run = G and G.STATES and (G.STATE==G.STATES.GAME_OVER or G.STATE==G.STATES.MENU)
+  if e2e and not e2e.exiting then
+    local now_e2e=(love and love.timer and love.timer.getTime) and love.timer.getTime() or 0
+    if not e2e.started then
+      if G and G.SETTINGS then
+        G.SETTINGS.tutorial_complete=true
+        G.SETTINGS.GAMESPEED=4
+        if G.SETTINGS.SOUND then G.SETTINGS.SOUND.volume=0 end
+      end
+      if G and G.STAGES and G.STAGE==G.STAGES.MAIN_MENU and G.FUNCS and type(G.FUNCS.start_run)=="function" then
+        if not e2e.start_at then e2e.start_at=now_e2e+0.75 end
+        if now_e2e>=e2e.start_at then
+          e2e.started=true
+          e2e.last_progress_at=now_e2e
+          cfg.autoplay_speed=1
+          cfg.allow_exec=true
+          cfg.seen_help=true
+          show_help=false
+          visible=true
+          autoplay=true
+          if auto_watchdog then auto_watchdog:reset() end
+          e2e_log({event="start_run", seed=e2e.seed, max_moves=e2e.max_moves})
+          local ok_sr, err_sr=pcall(G.FUNCS.start_run, nil, {stake=1, seed=e2e.seed})
+          if not ok_sr then
+            e2e_log({event="start_run_error", error=tostring(err_sr)})
+            e2e_finish(1, "start_run_failed")
+          end
+        end
+      end
+    else
+      if G and G.STATES and G.STATE==G.STATES.GAME_OVER then
+        e2e_finish(0, "game_over")
+      elseif G and G.GAME and G.GAME.won then
+        e2e_finish(0, "run_won")
+      elseif in_run and not leaving_run and not e2e.entered_run then
+        e2e.entered_run=true
+        autoplay=true
+        visible=true
+        e2e.last_progress_at=now_e2e
+      elseif e2e.last_progress_at and (now_e2e - e2e.last_progress_at) > 25.0 then
+        e2e_finish(1, "e2e_stalled")
+      end
+    end
+  end
   if not in_run or leaving_run then
     pause_autoplay(nil)
   end
@@ -460,6 +598,18 @@ love.draw=function(...)
     reset_state(); return
   end
   last_phase=phase
+  if e2e and e2e.started and not e2e.exiting and phase~=e2e.last_phase then
+    e2e.last_phase=phase
+    e2e.last_progress_at=(love and love.timer and love.timer.getTime) and love.timer.getTime() or e2e.last_progress_at
+    local rr=G and G.GAME and G.GAME.round_resets
+    e2e_log({
+      event="phase",
+      phase=phase,
+      ante=rr and rr.ante or nil,
+      round=G and G.GAME and G.GAME.round or nil,
+      money=G and G.GAME and G.GAME.dollars or nil,
+    })
+  end
   local hover_id=nil
   if last_ui and last_ui.hitboxes and V.hit_test and love and love.mouse and love.mouse.getPosition then
     local mx, my=love.mouse.getPosition()
@@ -488,11 +638,11 @@ love.draw=function(...)
         auto_last_sig=sig
         auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
       elseif now>=auto_ready_at then
-        local exec_ok, exec_err=do_exec("RoundEval")
+        local exec_ok, exec_err=do_exec("RoundEval", nil, true, false)
         auto_ready_at=nil; auto_last_sig=nil
         if exec_err~="stale state" then
           if auto_watchdog then
-            local should_pause, pause_reason=auto_watchdog:on_attempt(sig, exec_ok, exec_err)
+            local should_pause, pause_reason=auto_watchdog:on_attempt(sig, exec_ok, exec_err, "Cash Out", "RoundEval")
             if should_pause then pause_autoplay(pause_reason) end
           elseif not exec_ok then
             pause_autoplay("Auto paused: "..tostring(exec_err or "action failed"))
@@ -533,14 +683,24 @@ love.draw=function(...)
         auto_last_sig=sig
         auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
       elseif now>=auto_ready_at then
-        local exec_ok, exec_err=do_exec(phase)
+        local step_key=(ok_e and E and type(E.step_key)=="function") and E.step_key(last_snapshot, phase) or phase
+        local choices=(type(panel.exec_choices)=="table" and #panel.exec_choices>0) and panel.exec_choices or {panel.exec_choice}
+        local chosen, block_err, broke_cycle=panel.exec_choice, nil, false
+        if auto_watchdog and type(auto_watchdog.choose_move)=="function" then
+          chosen, block_err, broke_cycle=auto_watchdog:choose_move(G, phase, sig, step_key, choices)
+        end
         auto_ready_at=nil; auto_last_sig=nil
-        if exec_err~="stale state" then
-          if auto_watchdog then
-            local should_pause, pause_reason=auto_watchdog:on_attempt(sig, exec_ok, exec_err)
-            if should_pause then pause_autoplay(pause_reason) end
-          elseif not exec_ok then
-            pause_autoplay("Auto paused: "..tostring(exec_err or "action failed"))
+        if not chosen then
+          pause_autoplay(block_err or "Auto paused: move loop detected")
+        else
+          local exec_ok, exec_err=do_exec(phase, chosen, true, broke_cycle)
+          if exec_err~="stale state" then
+            if auto_watchdog then
+              local should_pause, pause_reason=auto_watchdog:on_attempt(sig, exec_ok, exec_err, chosen.action, step_key, broke_cycle)
+              if should_pause then pause_autoplay(pause_reason) end
+            elseif not exec_ok then
+              pause_autoplay("Auto paused: "..tostring(exec_err or "action failed"))
+            end
           end
         end
       end

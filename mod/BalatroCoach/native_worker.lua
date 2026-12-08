@@ -73,7 +73,7 @@ while true do
   if quit then break end
 
   if type(req) == "string" then
-    local out = take_string(lib.balatro_coach_advise(handle, req, 3))
+    local out = take_string(lib.balatro_coach_advise(handle, req, 6))
     if out then
       res_chan:push(out)
     else

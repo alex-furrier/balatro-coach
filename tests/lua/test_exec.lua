@@ -334,10 +334,13 @@ end
 do
   local G, log = make_G(STATES.ROUND_EVAL)
   G.STATE_COMPLETE = true
-  G.round_eval = { get_UIE_by_ID = function(_, id) return id == "cash_out_button" and { id = "cash_out_button" } or nil end }
+  local co_btn = { id = "cash_out_button", config = { button = "cash_out" } }
+  G.round_eval = { get_UIE_by_ID = function(_, id) return id == "cash_out_button" and co_btn or nil end }
   assert(E.current_phase(G) == "RoundEval", "expected RoundEval phase")
   assert_ok(G, { action = "Cash Out" }, "RoundEval")
-  assert(#log == 1 and log[1].fn == "cash_out" and type(log[1].arg) == "table" and type(log[1].arg.config) == "table")
+  assert(#log == 1 and log[1].fn == "cash_out" and log[1].arg == co_btn and co_btn.config.button == nil)
+  -- Second Cash Out while still transitioning must fail closed (prevents double cash-out & watchdog trip)
+  assert_fail(G, log, { action = "Cash Out" }, "RoundEval", "already triggered")
 
   -- Cash Out fails closed while round_eval is still tallying rewards (no cash_out_button yet)
   G, log = make_G(STATES.ROUND_EVAL)
@@ -349,12 +352,20 @@ do
   G.STATE_COMPLETE = false
   assert_fail(G, log, { action = "Cash Out" }, "RoundEval", "still animating")
 
-  -- Cash Out also succeeds when cash_out_button lives in G.I.UIBOX
+  -- Cash Out also succeeds when cash_out_button lives in G.I.UIBOX (skipping stale disabled button from prior round)
   G, log = make_G(STATES.ROUND_EVAL)
   G.STATE_COMPLETE = true
   G.round_eval = { get_UIE_by_ID = function() return nil end }
-  G.I = { UIBOX = { { get_UIE_by_ID = function(_, id) return id == "cash_out_button" and { id = "cash_out_button" } or nil end } } }
+  local stale_co = { id = "cash_out_button", config = { button = nil } }
+  local fresh_co = { id = "cash_out_button", config = { button = "cash_out" } }
+  G.I = {
+    UIBOX = {
+      { get_UIE_by_ID = function(_, id) return id == "cash_out_button" and stale_co or nil end },
+      { get_UIE_by_ID = function(_, id) return id == "cash_out_button" and fresh_co or nil end },
+    },
+  }
   assert_ok(G, { action = "Cash Out" }, "RoundEval")
+  assert(log[1].arg == fresh_co and fresh_co.config.button == nil)
 
   -- Locked controller fails closed
   G, log = make_G(STATES.ROUND_EVAL)
@@ -411,6 +422,7 @@ do
   assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2, item_key = "j_wrong" }, "Playing", "item_key mismatch")
   G.jokers.cards[1].pinned = true
   assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2 }, "Playing", "pinned")
+  assert_fail(G, log, { action = "Move Joker", from_index = 2, to_index = 1 }, "Playing", "cannot move onto pinned joker")
   G.jokers.cards[1].pinned = false
   G.jokers = nil
   assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2 }, "Playing", "G.jokers unavailable")
@@ -485,6 +497,74 @@ do
   assert(p4 == false, "watchdog must reset after tripping")
   wd:reset()
   assert(wd.last_sig == nil and wd.same_count == 0)
+end
+
+-- 10. Cycle-aware watchdog: 2-cycle oscillation, Move Joker cycle-breaking fallback, and step_key reset
+do
+  local G = make_G(STATES.SELECTING_HAND)
+  local wd = E.new_watchdog(3, 2)
+  local sk1 = E.step_key({ phase = "Playing", ante = 1, round = 1, hands_left = 4, discards_left = 3, money = 4, chips = 0 }, "Playing")
+  local sk2 = E.step_key({ phase = "Playing", ante = 1, round = 1, hands_left = 3, discards_left = 3, money = 4, chips = 120 }, "Playing")
+  assert(sk1 ~= sk2, "step_key must change when hands_left/chips change")
+
+  local move12 = { action = "Move Joker", from_index = 1, to_index = 2 }
+  local move21 = { action = "Move Joker", from_index = 2, to_index = 1 }
+  local bad_alt = { action = "Play", slots = { 99 } } -- illegal slot, must be skipped
+  local play_alt = { action = "Play", slots = { 1, 2 } }
+
+  -- Step 1 (State A): Move Joker 1 -> 2 allowed
+  local c1, err1, broke1 = wd:choose_move(G, "Playing", "sigA", sk1, { move12, bad_alt, play_alt })
+  assert(c1 == move12 and err1 == nil and broke1 == false)
+  local pa1, ra1 = wd:on_attempt("sigA", true, nil, "Move Joker", sk1)
+  assert(pa1 == false and ra1 == nil and wd.consec_moves == 1)
+
+  -- Step 2 (State B): Move Joker 2 -> 1 allowed
+  local c2, err2, broke2 = wd:choose_move(G, "Playing", "sigB", sk1, { move21, bad_alt, play_alt })
+  assert(c2 == move21 and err2 == nil and broke2 == false)
+  local pa2, ra2 = wd:on_attempt("sigB", true, nil, "Move Joker", sk1)
+  assert(pa2 == false and ra2 == nil and wd.consec_moves == 2)
+
+  -- Step 3 (Back at State A -> 2-cycle AND consec_moves >= 2): must pick top legal non-Move-Joker alt (play_alt, skipping bad_alt)
+  local c3, err3, broke3 = wd:choose_move(G, "Playing", "sigA", sk1, { move12, bad_alt, play_alt })
+  assert(c3 == play_alt and err3 == nil and broke3 == true,
+    "expected cycle-breaking fallback to play_alt, got: " .. tostring(c3 and c3.action) .. " err=" .. tostring(err3))
+  -- Recording the cycle-breaking move in on_attempt must NOT trip state cycle detection!
+  local pa3, ra3 = wd:on_attempt("sigA", true, nil, c3.action, sk1, broke3)
+  assert(pa3 == false and ra3 == nil and wd.consec_moves == 0,
+    "cycle-breaking move must not trip on_attempt, got: " .. tostring(ra3))
+
+  -- After step_key advances (e.g. hand played), Move Joker history resets cleanly
+  local c4, err4, broke4 = wd:choose_move(G, "Playing", "sigA", sk2, { move12, play_alt })
+  assert(c4 == move12 and err4 == nil and broke4 == false, "step_key advance must clear seen_sigs & consec_moves")
+
+  -- Move Joker loop with NO legal non-Move-Joker alternative must pause with 'Auto paused: move loop detected'
+  wd:reset()
+  assert(wd:on_attempt("sigA", true, nil, "Move Joker", sk1) == false)
+  assert(wd:on_attempt("sigB", true, nil, "Move Joker", sk1) == false)
+  local c5, err5, broke5 = wd:choose_move(G, "Playing", "sigA", sk1, { move12, move21, bad_alt })
+  assert(c5 == nil and broke5 == false and err5 == "Auto paused: move loop detected",
+    "expected move loop pause when no safe alternative exists, got: " .. tostring(err5))
+
+  -- 3-state Move Joker chain (A -> B -> C) trips on 3rd Move Joker via consec_moves >= 2 even without revisiting A
+  wd:reset()
+  assert(wd:on_attempt("sigA", true, nil, "Move Joker", sk1) == false)
+  assert(wd:on_attempt("sigB", true, nil, "Move Joker", sk1) == false)
+  local c6, err6, broke6 = wd:choose_move(G, "Playing", "sigC", sk1, { move12, play_alt })
+  assert(c6 == play_alt and err6 == nil and broke6 == true, "expected consec_moves limit to break 3-step Move Joker chain")
+
+  -- Multi-step non-Move-Joker cycle (A -> B -> A) detected by choose_move and on_attempt
+  wd:reset()
+  assert(wd:on_attempt("sigA", true, nil, "Reroll", sk1) == false)
+  assert(wd:on_attempt("sigB", true, nil, "Reroll", sk1) == false)
+  local c7, err7 = wd:choose_move(G, "Playing", "sigA", sk1, { play_alt })
+  assert(c7 == nil and err7 == "Auto paused: state cycle detected", "expected state cycle pause, got: " .. tostring(err7))
+
+  wd:reset()
+  assert(wd:on_attempt("sigA", true, nil, "Reroll", sk1) == false)
+  assert(wd:on_attempt("sigB", true, nil, "Reroll", sk1) == false)
+  local p_cyc, r_cyc = wd:on_attempt("sigA", true, nil, "Reroll", sk1)
+  assert(p_cyc == true and r_cyc == "Auto paused: state cycle detected",
+    "expected on_attempt to catch A->B->A cycle, got: " .. tostring(r_cyc))
 end
 
 print("test_exec.lua: ALL PASSED")

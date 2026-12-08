@@ -368,7 +368,9 @@ function M.model(p,best,detail,policy)
     for idx,choice in ipairs(policy.choices) do
       if type(choice.label)~="string" or #choice.label==0 then return nil end
       local prob=choice.policy_probability or 0
-      if idx>1 and top_prob>=0.95 and prob<0.005 then
+      if idx>3 then
+        -- Keep extra choices in exec_choices for cycle breaking without overflowing the panel.
+      elseif idx>1 and top_prob>=0.95 and prob<0.005 then
         filtered_tail=true
       else
         alternatives[#alternatives+1]={
@@ -390,7 +392,7 @@ function M.model(p,best,detail,policy)
     return {mode=mode,phase=phase,alternatives=alternatives,detail=detail,
       filtered_tail=filtered_tail,money=type(p.money)=="number" and ("$"..fmt(p.money)) or nil,
       picks_left=type(p.pack_choices_left)=="number" and p.pack_choices_left or nil,
-      exec_choice=policy.choices[1]}
+      exec_choice=policy.choices[1],exec_choices=policy.choices}
   end
   if policy and policy.status=="ok" and (policy.scope=="playing" or policy.scope=="ante1-blind" or policy.scope=="opening-hand-only") and #policy.choices>=1 then
     local top_prob=policy.choices[1].policy_probability or 0
@@ -415,7 +417,9 @@ function M.model(p,best,detail,policy)
         end
       end
       local prob=choice.policy_probability or 0
-      if idx>1 and top_prob>=0.95 and prob<0.005 then
+      if idx>3 then
+        -- Keep extra choices in exec_choices for cycle breaking without overflowing the panel.
+      elseif idx>1 and top_prob>=0.95 and prob<0.005 then
         filtered_tail=true
       elseif is_card_act then
         local preview=choice.preview
@@ -464,7 +468,7 @@ function M.model(p,best,detail,policy)
     end
     return {mode="policy",alternatives=alternatives,detail=detail,filtered_tail=filtered_tail,
       remaining=fmt(math.max(0,p.requirement-p.chips)),
-      exec_choice=policy.choices[1]}
+      exec_choice=policy.choices[1],exec_choices=policy.choices}
   end
   local reason=(policy and policy.status=="unsupported") and short_text(policy.reason,48) or nil
   if not best then
