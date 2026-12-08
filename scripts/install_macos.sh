@@ -70,12 +70,27 @@ fi
 info "SHA-256 verified ($ACTUAL_SHA)."
 
 # 4. Install cleanly into ~/Library/Application Support/Balatro/Mods/BalatroCoach
+# Remove the old directory before moving the new one so native/libbalatro_coach.dylib
+# gets a fresh inode (avoiding Apple Silicon CODESIGNING Code 2 Invalid Page from
+# stale kernel code-signature page cache entries).
 mkdir -p "$MODS_DIR"
 unzip -q "$TMP_DIR/$ZIP_NAME" -d "$TMP_DIR/extract"
 [ -d "$TMP_DIR/extract/BalatroCoach" ] || die "Archive did not contain expected BalatroCoach/ directory."
 
 rm -rf "$TARGET_DIR"
 mv "$TMP_DIR/extract/BalatroCoach" "$TARGET_DIR"
+
+DYLIB_PATH="$TARGET_DIR/native/libbalatro_coach.dylib"
+if [ -f "$DYLIB_PATH" ] && command -v codesign >/dev/null 2>&1; then
+  if ! codesign --verify --strict "$DYLIB_PATH" >/dev/null 2>&1; then
+    info "Ad-hoc signing $DYLIB_PATH for Apple Silicon..."
+    codesign --force --sign - "$DYLIB_PATH" >/dev/null 2>&1 \
+      || die "Failed to ad-hoc sign $DYLIB_PATH."
+    codesign --verify --strict "$DYLIB_PATH" >/dev/null 2>&1 \
+      || die "Code signature verification failed for $DYLIB_PATH after ad-hoc signing."
+  fi
+fi
+
 info "Installed BalatroCoach ($TAG) to: $TARGET_DIR"
 
 # 5. Check Lovely (arm64) and Steamodded prerequisites
