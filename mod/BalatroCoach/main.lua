@@ -40,20 +40,8 @@ local function save_cfg()
   end
 end
 
-local function theme_index(name)
-  for i,k in ipairs(V.THEME_ORDER) do
-    if k==name then return i end
-  end
-  return 1
-end
-
 local function ensure_funcs()
   if G and G.FUNCS then
-    G.FUNCS.bcoach_cycle_theme=function(args)
-      local idx=(args and args.to_key) or 1
-      cfg.theme=V.THEME_ORDER[idx] or V.THEME_ORDER[1]
-      save_cfg()
-    end
     G.FUNCS.bcoach_cycle_opacity=function(args)
       local idx=(args and args.to_key) or 2
       if idx>=1 and idx<=#V.OPACITIES then
@@ -86,19 +74,10 @@ if mod then
           nodes={
             {
               n=UIT.T,
-              config={text="Balatro Coach Settings (Click UI | C Toggle | E Move | A Auto | S Speed | Tab | T | H)",scale=0.34,colour=G.C.UI.TEXT_LIGHT},
+              config={text="Balatro Coach Settings (Click UI | C Toggle | E Move | A Auto | S Speed | Tab | ? / H)",scale=0.34,colour=G.C.UI.TEXT_LIGHT},
             },
           },
         },
-        create_option_cycle({
-          label="Overlay Theme",
-          scale=0.85,
-          w=4.4,
-          options=V.THEME_LABELS,
-          current_option=theme_index(cfg.theme),
-          opt_callback="bcoach_cycle_theme",
-          colour=G.C.BLUE,
-        }),
         create_option_cycle({
           label="Panel Opacity",
           scale=0.85,
@@ -275,7 +254,7 @@ local function status()
   last_payload=json; last_response=raw
 end
 
-local last_key_t={f7=0,f8=0,f9=0,f10=0,c=0,e=0,a=0,s=0,tab=0,t=0,h=0}
+local last_key_t={f7=0,f8=0,f9=0,c=0,e=0,a=0,s=0,tab=0,h=0,help_q=0}
 local function debounced(k)
   local now=(love and love.timer and love.timer.getTime) and love.timer.getTime() or 0
   if now>0 and (now-(last_key_t[k] or 0))<0.35 then return true end
@@ -312,12 +291,6 @@ local function action_detail()
   user_toggled_run=true
   detail=not detail
   reset_state()
-end
-
-local function action_theme()
-  cfg.theme=V.next_theme(cfg.theme)
-  save_cfg()
-  sendInfoMessage("Balatro Coach theme: "..tostring(cfg.theme),"COACH")
 end
 
 local function action_autoplay()
@@ -361,10 +334,6 @@ SMODS.Keybind{key_pressed="f9",action=function()
   if debounced("f9") then return end
   action_detail()
 end}
-SMODS.Keybind{key_pressed="f10",action=function()
-  if debounced("f10") then return end
-  action_theme()
-end}
 
 SMODS.Keybind{key_pressed="c",action=function()
   if not can_use_easy_key() or debounced("c") then return end
@@ -378,12 +347,18 @@ SMODS.Keybind{key_pressed="tab",action=function()
   if not can_use_easy_key() or debounced("tab") then return end
   action_detail()
 end}
-SMODS.Keybind{key_pressed="t",action=function()
-  if not can_use_easy_key() or debounced("t") then return end
-  action_theme()
-end}
 SMODS.Keybind{key_pressed="h",action=function()
   if not can_use_easy_key() or debounced("h") then return end
+  action_help()
+end}
+SMODS.Keybind{key_pressed="?",action=function()
+  if not can_use_easy_key() or debounced("help_q") then return end
+  action_help()
+end}
+SMODS.Keybind{key_pressed="/",action=function()
+  local kb=love and love.keyboard
+  if not (kb and kb.isDown and (kb.isDown("lshift") or kb.isDown("rshift"))) then return end
+  if not can_use_easy_key() or debounced("help_q") then return end
   action_help()
 end}
 SMODS.Keybind{key_pressed="a",action=function()
@@ -414,8 +389,6 @@ love.mousepressed=function(x, y, button, ...)
       action_toggle()
     elseif hit=="detail" then
       action_detail()
-    elseif hit=="theme" then
-      action_theme()
     elseif hit=="help" then
       action_help()
     elseif hit=="exec" then
@@ -532,4 +505,4 @@ love.quit=function(...)
   if N and N.shutdown then pcall(N.shutdown) end
   if orig_quit then return orig_quit(...) end
 end
-sendInfoMessage("Balatro Coach loaded; Click UI or C toggle, E Do Move, A Auto, S Speed, Tab details, T theme, H help (F7-F10; "..tostring(cfg.theme)..")","COACH")
+sendInfoMessage("Balatro Coach loaded; Click UI or C toggle, E Do Move, A Auto, S Speed, Tab details, ? / H help (F7-F9)","COACH")

@@ -378,8 +378,8 @@ assert(res_cue and res_cue.panel_rect and #res_cue.hitboxes==2, "expected cue hi
 local seen_hdr_c, seen_hdr_e = {}, {}
 V.paint({box=function() end, text=function(_,_,s) seen_hdr_c[s]=true end}, m_play_c, 1280, 720)
 V.paint({box=function() end, text=function(_,_,s) seen_hdr_e[s]=true end}, m_play_e, 1280, 720)
-assert(seen_hdr_c["+"] and seen_hdr_c["Theme"] and seen_hdr_c["?"] and seen_hdr_c["x"], "expected collapsed header pills")
-assert(seen_hdr_e["-"] and seen_hdr_e["Theme"] and seen_hdr_e["?"] and seen_hdr_e["x"], "expected expanded header pills")
+assert(seen_hdr_c["+"] and not seen_hdr_c["Theme"] and seen_hdr_c["?"] and seen_hdr_c["x"], "expected collapsed header pills without Theme")
+assert(seen_hdr_e["-"] and not seen_hdr_e["Theme"] and seen_hdr_e["?"] and seen_hdr_e["x"], "expected expanded header pills without Theme")
 
 local expected_help_strings={
   "COACH CONTROLS & LEGEND",
@@ -390,26 +390,24 @@ local expected_help_strings={
   "A",
   "S",
   "Tab",
-  "T",
-  "H",
+  "H / ?",
   "Click buttons directly on the panel",
   "Toggle Coach on / off",
   "Do Move (execute top pick)",
   "Autoplay on / pause",
   "Cycle autoplay speed: 0.4s / 1.2s / 2.5s / 4.5s",
   "Expand / collapse details",
-  "Cycle theme (Arcade / Obsidian / Ribbon)",
   "Open / close this help card",
   "Pick % = neural policy preference (not win odds)",
   "Why = grounded score, draw, or interest note",
-  "Space / Esc pauses autoplay · F7-F10 · Mods -> BalatroCoach",
-  "Click Close or press H / C / Esc to dismiss",
+  "Space / Esc pauses autoplay · F7-F9 · Mods -> BalatroCoach",
+  "Click Close or press ? / H / C / Esc to dismiss",
 }
 
 for _,theme in ipairs(V.THEME_ORDER) do
   local cfg_h={theme=theme,show_why=true,opacity=2}
   local hm=V.help(cfg_h)
-  assert(hm.mode=="help" and #hm.keys==8 and #hm.legend==3)
+  assert(hm.mode=="help" and #hm.keys==7 and #hm.legend==3)
   local seen_help={}
   local hr=V.paint({box=function() end, text=function(_,_,s) seen_help[s]=true end}, hm, 1280, 720, cfg_h)
   assert(hr and hr.panel_rect and #hr.hitboxes==1 and hr.hitboxes[1].id=="help")
@@ -463,13 +461,14 @@ for _,panel in ipairs({m_play_e, shop_m8, blind_m8, pack_m8}) do
   local res=V.paint({box=function() end, text=function() end}, panel, 1280, 720, {theme="balatro_arcade",show_why=true,allow_exec=true})
   assert(res and res.panel_rect and res.hitboxes)
   local hm=hit_map(res.hitboxes)
-  for _,id in ipairs({"toggle","detail","theme","help","exec","auto","speed"}) do
+  for _,id in ipairs({"toggle","detail","help","exec","auto","speed"}) do
     local hb=hm[id]
     assert(hb, "missing hitbox '"..id.."' on mode "..panel.mode)
     assert(V.contains_rect(hb, hb.x+hb.w/2, hb.y+hb.h/2), "contains_rect true inside "..id)
     assert(not V.contains_rect(hb, hb.x-5, hb.y-5), "contains_rect false outside "..id)
     assert(V.hit_test(res.hitboxes, hb.x+hb.w/2, hb.y+hb.h/2)==id, "hit_test failed for "..id)
   end
+  assert(hm.theme==nil, "theme cycling hitbox must not be exposed on mode "..panel.mode)
   assert(V.hit_test(res.hitboxes, -10, -10)==nil)
   assert(V.contains_rect(res.panel_rect, res.panel_rect.x+4, res.panel_rect.y+4))
   local res_noexec=V.paint({box=function() end, text=function() end}, panel, 1280, 720, {theme="balatro_arcade",allow_exec=false})
@@ -511,6 +510,9 @@ print("M8 mouse-first hitboxes, exec_choice, Do Move (E), hover state & strict b
 assert(#V.AUTOPLAY_SPEEDS==4 and V.AUTOPLAY_SPEEDS[1]==0.4 and V.AUTOPLAY_SPEEDS[2]==1.2 and V.AUTOPLAY_SPEEDS[3]==2.5 and V.AUTOPLAY_SPEEDS[4]==4.5)
 assert(V.AUTOPLAY_LABELS[1]=="0.4s" and V.AUTOPLAY_LABELS[4]=="4.5s")
 assert(V.AUTOPLAY_NAMES[2]=="Normal (1.2s)" and V.AUTOPLAY_NAMES[4]=="Think (4.5s)")
+local default_cfg=dofile("mod/BalatroCoach/config.lua")
+assert(default_cfg.autoplay_speed==2, "config.lua default autoplay_speed must be 2 (1.2s Normal)")
+assert(default_cfg.theme=="balatro_arcade", "config.lua default theme must remain balatro_arcade")
 assert(V.normalize_cfg({}).autoplay_speed==2 and V.normalize_cfg({}).autoplay_active==false)
 assert(V.normalize_cfg({autoplay_speed=0}).autoplay_speed==2)
 assert(V.normalize_cfg({autoplay_speed=9}).autoplay_speed==2)

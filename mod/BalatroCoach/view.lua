@@ -210,15 +210,14 @@ function M.help(cfg)
       {"A","Autoplay on / pause"},
       {"S","Cycle autoplay speed: 0.4s / 1.2s / 2.5s / 4.5s"},
       {"Tab","Expand / collapse details"},
-      {"T","Cycle theme (Arcade / Obsidian / Ribbon)"},
-      {"H","Open / close this help card"},
+      {"H / ?","Open / close this help card"},
     },
     legend={
       "Pick % = neural policy preference (not win odds)",
       "Why = grounded score, draw, or interest note",
-      "Space / Esc pauses autoplay · F7-F10 · Mods -> BalatroCoach",
+      "Space / Esc pauses autoplay · F7-F9 · Mods -> BalatroCoach",
     },
-    footer="Click Close or press H / C / Esc to dismiss",
+    footer="Click Close or press ? / H / C / Esc to dismiss",
   }
 end
 local function short_text(r,limit)
@@ -446,7 +445,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
       text(rx,ry+math.max(1,math.floor((rh-size)/2)),label,size,fg or th.white,"center",rw,text_a)
       add_hit(id,rx,ry,rw,rh)
     end
-    local function header_pills(hdr_h,include_theme)
+    local function header_pills(hdr_h)
       local ph=hdr_h-4
       local py=5
       local rx=width-6
@@ -457,7 +456,6 @@ function M.paint(d,v,w,h,cfg,hover_id)
       end
       push("toggle",18,"x")
       push("help",18,"?")
-      if include_theme then push("theme",38,"Theme") end
       push("detail",18,v.detail and "-" or "+")
     end
     local function action_row(ry,bh,exec_lbl)
@@ -612,8 +610,8 @@ function M.paint(d,v,w,h,cfg,hover_id)
     paint_frame(box,width,height,th,alpha)
     -- Recessed header strip
     box(3,3,width-6,hdr_h,math.max(2,th.radius-3),th.header_bg,alpha)
-    text(11,compact and 6 or 7,header,10,th.muted,nil,width-116)
-    header_pills(hdr_h,true)
+    text(11,compact and 6 or 7,header,10,th.muted,nil,width-90)
+    header_pills(hdr_h)
 
     local body_y=hdr_h+(compact and 5 or 7)
     text(11,body_y,a.label,compact and 13 or 14,th.white,nil,width-94)
@@ -723,18 +721,18 @@ function M.paint(d,v,w,h,cfg,hover_id)
 
   if v.mode=="unavailable" then
     text(11,6,"COACH",10.5,th.muted,nil,width-90)
-    header_pills(hdr_h,false)
+    header_pills(hdr_h)
     text(11,hdr_h+7,v.reason and "Coach abstained" or "No score hint for this hand",13.5,th.white)
     if v.reason then
       text(11,hdr_h+27,v.reason,10,th.muted)
     end
-    text(11,height-17,"Click header buttons or press H / Tab / C",9.5,th.muted)
+    text(11,height-17,"Click header buttons or press ? / H / Tab / C",9.5,th.muted)
     return {hitboxes=hitboxes,panel_rect=panel_rect}
   end
 
   if v.mode=="policy" then
-    text(11,compact and 5 or 6,"COACH | "..th.short:upper(),10,th.muted,nil,width-124)
-    header_pills(hdr_h,true)
+    text(11,compact and 5 or 6,"COACH | "..th.short:upper(),10,th.muted,nil,width-96)
+    header_pills(hdr_h)
 
     local a=v.alternatives[1]
     local is_inv=(a.action=="Use Consumable" or a.action=="Sell Joker" or a.action=="Sell Consumable")
@@ -825,7 +823,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
 
   -- Score-only fallback hint
   text(11,compact and 5 or 6,"BEST SCORE NOW",10.5,th.muted,nil,width-90)
-  header_pills(hdr_h,false)
+  header_pills(hdr_h)
   local body_y=hdr_h+5
   text(11,body_y,v.hand,18,th.white)
   box(width-99,body_y-1,88,27,5,th.play,text_a)
