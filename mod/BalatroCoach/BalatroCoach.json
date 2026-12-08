@@ -1,11 +1,11 @@
 {
   "id":"balatrocoach",
-  "name":"Balatro Coach (development)",
+  "name":"Balatro Coach",
   "author":["BalatroAI contributors", "Balatro Coach prototype"],
   "description":"Local strategy coach with mouse-first controls and safe 1-click Do Move (E). C Toggle, E Do Move, Tab Details, T Theme, H Help (F7-F10 also work).",
   "prefix":"bcoach",
   "main_file":"main.lua",
-  "version":"0.6.0",
+  "version":"0.0.1",
   "badge_colour":"387C70",
   "dependencies":["Steamodded"]
 }

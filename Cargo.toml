@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "balatro-coach"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Standalone AI coach for Balatro powered by SP320M ONNX and Steamodded"

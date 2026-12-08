@@ -1,6 +1,6 @@
 {
   "name": "BalatroCoach",
-  "version_number": "0.1.0",
+  "version_number": "0.0.1",
   "website_url": "https://github.com/alex-furrier/balatro-coach",
   "description": "Standalone local AI strategy coach for Balatro powered by SP320M ONNX and Steamodded.",
   "dependencies": []

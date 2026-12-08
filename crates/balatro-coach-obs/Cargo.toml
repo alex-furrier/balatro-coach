@@ -1,6 +1,6 @@
 [package]
 name = "balatro-coach-obs"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust obs-v5 observation builder, legality masks, and hand preview for balatro-coach"
