@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/balatro-engine", "crates/balatro-coach-obs"]
+resolver = "2"
+
 [package]
 name = "balatro-coach"
 version = "0.1.0"
@@ -6,5 +10,9 @@ rust-version = "1.88"
 description = "Standalone AI coach for Balatro powered by SP320M ONNX and Steamodded"
 
 [dependencies]
+balatro-coach-obs = { path = "crates/balatro-coach-obs" }
+balatro-engine = { path = "crates/balatro-engine" }
 crossterm = "0.28"
 ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
