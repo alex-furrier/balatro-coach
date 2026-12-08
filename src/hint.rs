@@ -224,10 +224,14 @@ fn active_blind(p: &Value) -> &'static str {
 }
 
 fn active_tag(p: &Value) -> String {
-    let key = match active_blind(p) {
-        "Big" => p.get("big_tag").and_then(Value::as_str),
-        _ => p.get("small_tag").and_then(Value::as_str),
+    let field = match active_blind(p) {
+        "Big" => "big_tag",
+        _ => "small_tag",
     };
+    let key = p
+        .get(field)
+        .and_then(Value::as_str)
+        .or_else(|| p.get("opening").and_then(|o| o.get(field)).and_then(Value::as_str));
     key.filter(|s| !s.is_empty()).map(pretty_key).unwrap_or_else(|| "Tag".into())
 }
 

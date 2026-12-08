@@ -114,7 +114,18 @@ fn explain_discard(rec: &Recommendation, p: &Value) -> WhyText {
                 .enumerate()
                 .filter(|(i, _)| !rec.positions.contains(i))
                 .filter_map(|(_, c)| {
-                    let r = parse_rank(c.get("rank").and_then(Value::as_str)?)?;
+                    let r = c
+                        .get("rank")
+                        .and_then(|v| {
+                            v.as_str()
+                                .and_then(parse_rank)
+                                .or_else(|| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        })
+                        .or_else(|| {
+                            c.get("id")
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u8::try_from(n).ok())
+                        })?;
                     let s = c.get("suit").and_then(Value::as_str).unwrap_or("");
                     Some((r, s))
                 })
