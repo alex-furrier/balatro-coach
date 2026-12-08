@@ -372,7 +372,7 @@ print("M6 3 themes (balatro_arcade, obsidian_gold, compact_ribbon), why TL;DR & 
 -- M7/M8: Mouse-first Controls & Legend Help popup across all 3 themes & resolutions, plus clickable cue/header pills
 local seen_cue={}
 local res_cue=V.paint({box=function() end, text=function(_,_,s) seen_cue[s]=true end}, V.cue("Playing"), 1280, 720)
-assert(seen_cue["Coach"] and seen_cue["?"], "expected clickable cue pills 'Coach' and '?'")
+assert(seen_cue["Coach (C)"] and seen_cue["v"] and seen_cue["?"], "expected clickable Option B cue pill 'Coach (C)', 'v', and '?'")
 assert(res_cue and res_cue.panel_rect and #res_cue.hitboxes==2, "expected cue hitboxes")
 
 local seen_hdr_c, seen_hdr_e = {}, {}
@@ -584,3 +584,172 @@ for _,theme in ipairs(V.THEME_ORDER) do
   end
 end
 print("M9 Cash Out panel, Autoplay speed/toggle hitboxes, active state & strict bounds: PASS")
+
+-- M10: Option B Glanceable Action Pill (5 states, box() vector primitives, no %, hitboxes, non-vanishing, bounds)
+local p_flush={chips=0,requirement=300,cards={
+  {rank="Ace",suit="Hearts",visible=true},
+  {rank="King",suit="Hearts",visible=true},
+  {rank="Queen",suit="Hearts",visible=true},
+  {rank="Jack",suit="Hearts",visible=true},
+  {rank="9",suit="Hearts",visible=true},
+}}
+local m_flush=V.model(p_flush,best,false,{status="ok",scope="playing",choices={
+  {action="Play",slots={1,2,3,4,5},policy_probability=0.91,preview={hand="Flush",luck_free_points=280}},
+}})
+local m_disc3=V.model(p_flush,best,false,{status="ok",scope="playing",choices={
+  {action="Discard",slots={1,2,3},policy_probability=0.77},
+}})
+local m_skip_orb=V.model(p_bs,nil,false,{status="ok",scope="blind-select",choices={
+  {action="Skip Blind",label="Skip for Orbital Tag",policy_probability=0.83},
+}})
+local m_take_merc=V.model(p_pk,nil,false,{status="ok",scope="pack",choices={
+  {action="Pick Pack",label="Pick Mercury",policy_probability=0.79},
+}})
+assert(V.glance_action(m_flush)=="Play: Flush")
+assert(V.glance_action(m_disc3)=="Discard 3")
+assert(V.glance_action(sv_compact)=="Buy: Blueprint")
+assert(V.glance_action(m_skip_orb)=="Skip: Orbital")
+assert(V.glance_action(bsv_compact)=="Play Blind")
+assert(V.glance_action(m_take_merc)=="Take: Mercury")
+assert(V.glance_action(pkv_compact)=="Take: The Empress")
+assert(V.glance_action(co_idle)=="Cash Out")
+assert(V.glance_action(mv_compact)=="Use: The Empress")
+assert(V.glance_action(sv_mid)=="Sell: Luchador")
+assert(V.glance_action(V.model(p,best,false))=="Play: Pair")
+
+local function render_cue(cue_model, cfg_opt, hover)
+  local boxes, texts, cols = {}, {}, {}
+  local res=V.paint({
+    box=function(x,y,a,b,r,col)
+      boxes[#boxes+1]={x=x,y=y,w=a,h=b,r=r,col=col}
+      cols[col]=true
+    end,
+    text=function(_,_,s)
+      texts[#texts+1]=s
+      assert(not s:find("%%",1), "collapsed pill must never show % confidence: "..s)
+      assert(not s:find("\226\151\143",1,true), "collapsed pill must not use Unicode circle glyph")
+      assert(not s:find("\226\154\160",1,true), "collapsed pill must not use Unicode warning glyph")
+      assert(not s:find("\226\150\190",1,true), "collapsed pill must not use Unicode triangle glyph")
+    end,
+  }, cue_model, 1024, 640, cfg_opt, hover)
+  local tset={}
+  for _,s in ipairs(texts) do tset[s]=true end
+  return res, boxes, texts, tset, cols
+end
+
+-- 1. Waiting / Idle: hollow vector ring + Coach (C) + v + ?
+local c_wait=V.cue("Playing")
+assert(c_wait.status=="waiting")
+local r_wait, b_wait, _, t_wait, col_wait = render_cue(c_wait, {theme="balatro_arcade"})
+assert(t_wait["Coach (C)"] and t_wait["v"] and t_wait["?"])
+assert(col_wait["#7a9aa0"] and col_wait["#3c5a62"] and col_wait["#1d2f36"] and col_wait["#b7cfc5"], "waiting pill needs distinct border, raised bevel/face, and hollow ring")
+assert(r_wait.panel_rect.w>=175 and r_wait.panel_rect.w<=210, "waiting pill width out of compact range: "..r_wait.panel_rect.w)
+local hm_wait=hit_map(r_wait.hitboxes)
+assert(hm_wait.toggle and hm_wait.help and not hm_wait.auto)
+
+-- 2. Hint Ready: filled green/teal vector circle + concise 1-line move (no %) + v + ?
+local c_ready=V.cue("Playing",{panel=m_flush})
+assert(c_ready.status=="ready" and c_ready.action=="Play: Flush")
+local r_ready, _, _, t_ready, col_ready = render_cue(c_ready, {theme="balatro_arcade"})
+assert(t_ready["Play: Flush"] and t_ready["v"] and t_ready["?"])
+assert(col_ready["#2e9968"] and col_ready["#7ee081"], "ready pill must draw filled green/teal vector circle")
+assert(r_ready.panel_rect.w>=175 and r_ready.panel_rect.w<=210, "ready pill width out of compact range: "..r_ready.panel_rect.w)
+
+-- Long action truncates cleanly and stays within 210px logical width
+local c_long=V.cue("Shop",{action="Buy: Very Long Modded Legendary Joker Name 99%"})
+local r_long, _, txt_long = render_cue(c_long, {theme="balatro_arcade"})
+assert(r_long.panel_rect.w<=210, "long ready pill exceeded 210px logical width: "..r_long.panel_rect.w)
+local saw_trunc=false
+for _,s in ipairs(txt_long) do if s:find("%.%.%.$") then saw_trunc=true end end
+assert(saw_trunc, "expected clean ellipsis truncation for long collapsed pill action")
+
+-- 3. Thinking / Loading: 3-bar vector pulse (animates across time) + Coach · Thinking + v + ? (never vanishes)
+local c_think0=V.cue("Playing",{pending=true,now=0.0})
+local c_think1=V.cue("Playing",{pending=true,now=0.2})
+assert(c_think0.status=="thinking" and c_think1.status=="thinking")
+local r_t0, b_t0, _, t_t0, col_t0 = render_cue(c_think0, {theme="balatro_arcade"})
+local _, b_t1 = render_cue(c_think1, {theme="balatro_arcade"})
+assert(t_t0["Coach · Thinking"] and t_t0["v"] and t_t0["?"])
+assert(col_t0["#009dff"] and col_t0["#f3b958"], "thinking pill must draw 3-bar pulse in play + accent colors")
+assert(r_t0.panel_rect and r_t0.panel_rect.w>=175 and r_t0.panel_rect.w<=210)
+-- Verify bar heights animate between frames
+local pulse_diff=false
+for i=1,math.min(#b_t0,#b_t1) do
+  if b_t0[i].h~=b_t1[i].h then pulse_diff=true; break end
+end
+assert(pulse_diff, "expected 3-bar vector pulse heights to animate with now")
+
+-- 4. Abstained / Engine Offline: coral square with '!' + non-vanishing in Shop/BlindSelect/Pack
+local c_abs=V.cue("Shop",{abstained=true})
+assert(c_abs.status=="abstained")
+local r_abs, _, _, t_abs, col_abs = render_cue(c_abs, {theme="balatro_arcade"})
+assert(t_abs["!"] and t_abs["Coach · Abstained"] and t_abs["v"] and t_abs["?"])
+assert(col_abs["#fe5f55"], "abstained pill must use coral accent")
+assert(r_abs.panel_rect and r_abs.panel_rect.w>=175 and r_abs.panel_rect.w<=210)
+
+local c_off=V.cue("Pack",{offline=true})
+assert(c_off.status=="offline")
+local r_off, _, _, t_off, col_off = render_cue(c_off, {theme="balatro_arcade"})
+assert(t_off["!"] and t_off["Engine offline"] and t_off["v"] and t_off["?"])
+assert(col_off["#fe5f55"], "offline pill must use coral accent")
+
+-- 5. Auto Active: amber square with 'A' + Auto <speed> · <short move> + clickable inline pause ('||') + '?'
+local c_auto=V.cue("Playing",{panel=m_flush,autoplay_active=true,autoplay_speed=2})
+assert(c_auto.status=="auto")
+local r_auto, _, _, t_auto, col_auto = render_cue(c_auto, {theme="balatro_arcade",autoplay_active=true,autoplay_speed=2})
+assert(t_auto["A"] and t_auto["||"] and t_auto["v"] and t_auto["?"])
+assert(t_auto["Auto 1.2s · Play: Flush"], "expected 'Auto 1.2s · Play: Flush' in Auto Active pill")
+assert(col_auto["#f3b958"] and col_auto["#c97a16"], "auto pill must use amber vector square + pause button")
+assert(r_auto.panel_rect.w>=175 and r_auto.panel_rect.w<=210)
+local hm_auto=hit_map(r_auto.hitboxes)
+assert(hm_auto.toggle and hm_auto.auto and hm_auto.help, "auto pill must expose toggle, inline auto pause, and help hitboxes")
+assert(V.hit_test(r_auto.hitboxes, hm_auto.auto.x+hm_auto.auto.w/2, hm_auto.auto.y+hm_auto.auto.h/2)=="auto")
+assert(V.hit_test(r_auto.hitboxes, hm_auto.toggle.x+hm_auto.toggle.w/2, hm_auto.toggle.y+hm_auto.toggle.h/2)=="toggle")
+assert(V.hit_test(r_auto.hitboxes, hm_auto.help.x+hm_auto.help.w/2, hm_auto.help.y+hm_auto.help.h/2)=="help")
+
+-- Strict bounds across all 5 collapsed pill states, 3 themes, and 5 resolutions
+local all_cues={
+  V.cue("Playing"),
+  V.cue("Playing",{panel=m_flush}),
+  V.cue("Playing",{pending=true,now=0.35}),
+  V.cue("Playing",{abstained=true}),
+  V.cue("Playing",{offline=true}),
+  V.cue("Playing",{panel=m_flush,autoplay_active=true,autoplay_speed=2}),
+}
+local topleft_cues={
+  V.cue("Shop",{panel=sv_compact}),
+  V.cue("Shop",{abstained=true}),
+  V.cue("BlindSelect",{panel=m_skip_orb}),
+  V.cue("Pack",{pending=true,now=0.1}),
+  V.cue("Pack",{offline=true}),
+  V.cue("RoundEval",{panel=co_idle,autoplay_active=true,autoplay_speed=1}),
+}
+for _,theme in ipairs(V.THEME_ORDER) do
+  local cfg_c={theme=theme,opacity=2}
+  for _,wh in ipairs({{320,200},{1280,720},{1920,1080},{1728,1068},{2560,1080}}) do
+    local w,h=wh[1],wh[2]
+    for _,cm in ipairs(all_cues) do
+      local _,max_y=measure_bounds(cm, w, h)
+      assert(max_y<=h*0.50+1, string.format("M10 playing cue %s bottom %g > 50%% of %d (%s)", cm.status, max_y, h, theme))
+    end
+  end
+  for _,wh in ipairs({{1024,640},{1280,720},{1920,1080},{1728,1068},{2560,1080}}) do
+    local w,h=wh[1],wh[2]
+    for _,cm in ipairs(topleft_cues) do
+      local sx,sy=0,0
+      V.paint({
+        box=function(x,y,a,b)
+          assert(x>=0 and y>=0 and x+a<=w and y+b<=h)
+          if x+a>sx then sx=x+a end
+          if y+b>sy then sy=y+b end
+        end,
+        text=function(x,y,s,size,_,_,width)
+          assert(x>=0 and y>=0 and x+width<=w and y+size<=h)
+        end
+      }, cm, w, h, cfg_c)
+      assert(sx<=w*0.35+1, string.format("M10 %s cue width %g > 35%% of %d (%s)", cm.phase, sx, w, theme))
+      assert(sy<=h*0.35+1, string.format("M10 %s cue height %g > 35%% of %d (%s)", cm.phase, sy, h, theme))
+    end
+  end
+end
+print("M10 Option B Glanceable Action Pill (5 states, vector shapes, no %, hitboxes, non-vanishing, bounds): PASS")

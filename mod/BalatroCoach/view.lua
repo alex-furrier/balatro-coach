@@ -184,8 +184,103 @@ local function tokens_for(p,slots)
   end
   return tokens
 end
-function M.cue(phase)
-  return {mode="cue",phase=phase or "Playing"}
+local function short_text(r,limit)
+  if type(r)~="string" or #r==0 then return nil end
+  r=r:gsub("%s+"," "):gsub("^%s+",""):gsub("%s+$","")
+  if #r==0 then return nil end
+  local lim=limit or 48
+  if #r>lim then return r:sub(1,lim-3).."..." end
+  return r
+end
+
+function M.glance_action(panel)
+  if type(panel)~="table" then return nil end
+  if panel.mode=="cash_out" then return "Cash Out" end
+  if panel.mode=="hint" then
+    return (type(panel.hand)=="string" and #panel.hand>0) and ("Play: "..panel.hand) or nil
+  end
+  local a=(type(panel.alternatives)=="table") and panel.alternatives[1] or nil
+  if not a then return nil end
+  local act=a.action or ""
+  local lbl=type(a.label)=="string" and a.label or ""
+  if panel.mode=="policy" then
+    if act=="Play" then
+      return "Play: "..(#lbl>0 and lbl or "Hand")
+    elseif act=="Discard" then
+      local n=type(a.cards)=="table" and #a.cards or 0
+      return n>0 and ("Discard "..tostring(n)) or "Discard"
+    elseif act=="Use Consumable" then
+      local name=lbl:gsub("^Use%s+","")
+      return #name>0 and ("Use: "..name) or "Use"
+    elseif act=="Sell Joker" or act=="Sell Consumable" then
+      local name=lbl:gsub("^Sell%s+","")
+      return #name>0 and ("Sell: "..name) or "Sell"
+    end
+    return #lbl>0 and lbl or nil
+  end
+  if panel.mode=="shop_policy" or panel.mode=="blind_select_policy" or panel.mode=="pack_policy" then
+    if act=="Buy" or act=="Buy Voucher" or act=="Buy & Use" then
+      local name=lbl:gsub("^Buy%s+Voucher:%s*",""):gsub("^Buy%s*&%s*Use%s+",""):gsub("^Buy%s+","")
+      return #name>0 and ("Buy: "..name) or "Buy"
+    elseif act=="Open Pack" then
+      local name=lbl:gsub("^Open%s+",""):gsub("%s+Pack$","")
+      return #name>0 and ("Open: "..name) or "Open Pack"
+    elseif act=="Sell Joker" or act=="Sell Consumable" then
+      local name=lbl:gsub("^Sell%s+","")
+      return #name>0 and ("Sell: "..name) or "Sell"
+    elseif act=="Reroll" then
+      return "Reroll"
+    elseif act=="Next Round" then
+      return "Next Round"
+    elseif act=="Select Blind" then
+      return "Play Blind"
+    elseif act=="Skip Blind" then
+      local tag=lbl:gsub("^Skip%s+for%s+",""):gsub("^Skip%s+Blind%s*",""):gsub("%s+Tag$","")
+      return #tag>0 and ("Skip: "..tag) or "Skip Blind"
+    elseif act=="Pick Pack" then
+      local name=lbl:gsub("^Pick%s+",""):gsub("%s*%->.*$","")
+      return #name>0 and ("Take: "..name) or "Take Card"
+    elseif act=="Skip Pack" then
+      return "Skip Pack"
+    end
+    return #lbl>0 and lbl or nil
+  end
+  return nil
+end
+
+function M.cue(phase,opts)
+  local o=type(opts)=="table" and opts or {}
+  local status=o.status
+  local action=o.action
+  if not action and type(o.panel)=="table" then
+    action=M.glance_action(o.panel)
+  end
+  if not status then
+    if o.autoplay_active then
+      status="auto"
+    elseif o.pending then
+      status="thinking"
+    elseif o.offline then
+      status="offline"
+    elseif o.abstained then
+      status="abstained"
+    elseif action and #action>0 then
+      status="ready"
+    elseif type(o.panel)=="table" and o.panel.mode=="unavailable" then
+      status="abstained"
+    else
+      status="waiting"
+    end
+  end
+  return {
+    mode="cue",
+    phase=phase or "Playing",
+    status=status,
+    action=action,
+    now=tonumber(o.now) or 0,
+    autoplay_active=o.autoplay_active and true or false,
+    autoplay_speed=o.autoplay_speed,
+  }
 end
 function M.cash_out(cfg)
   local nc=M.normalize_cfg(cfg)
@@ -219,14 +314,6 @@ function M.help(cfg)
     },
     footer="Click Close or press ? / H / C / Esc to dismiss",
   }
-end
-local function short_text(r,limit)
-  if type(r)~="string" or #r==0 then return nil end
-  r=r:gsub("%s+"," "):gsub("^%s+",""):gsub("%s+$","")
-  if #r==0 then return nil end
-  local lim=limit or 48
-  if #r>lim then return r:sub(1,lim-3).."..." end
-  return r
 end
 local function pct(x)
   if x>0 and x<.001 then return "<0.1%" end
@@ -477,7 +564,40 @@ function M.paint(d,v,w,h,cfg,hover_id)
   end
 
   if v.mode=="cue" then
-    local width,height=compact and 106 or 116,compact and 20 or 22
+    local status=v.status or "waiting"
+    local auto_on=nc.autoplay_active or (cfg==nil and v.autoplay_active) or false
+    if auto_on and status~="auto" then
+      status="auto"
+    end
+    local speed_i=(cfg~=nil and cfg.autoplay_speed~=nil) and nc.autoplay_speed or (v.autoplay_speed or nc.autoplay_speed)
+    local speed_lbl=M.AUTOPLAY_LABELS[speed_i] or M.AUTOPLAY_LABELS[2]
+    local raw_act=type(v.action)=="string" and v.action or nil
+    if raw_act then raw_act=raw_act:gsub("%%","") end
+
+    local label
+    if status=="auto" then
+      local tail=raw_act and short_text(raw_act,12) or (v.status=="thinking" and "Thinking" or nil)
+      label=tail and ("Auto "..speed_lbl.." · "..tail) or ("Auto "..speed_lbl)
+      label=short_text(label,26) or ("Auto "..speed_lbl)
+    elseif status=="ready" then
+      label=short_text(raw_act or "Hint Ready",22) or "Hint Ready"
+    elseif status=="thinking" then
+      label="Coach · Thinking"
+    elseif status=="offline" then
+      label="Engine offline"
+    elseif status=="abstained" then
+      label="Coach · Abstained"
+    else
+      label="Coach (C)"
+    end
+
+    local height=compact and 22 or 24
+    local help_w=compact and 18 or 19
+    local pause_w=(status=="auto") and (compact and 20 or 22) or 0
+    local min_w=compact and 168 or 176
+    local max_w=compact and 202 or 210
+    local est_w=54 + pause_w + math.floor(#label*(compact and 5.6 or 6.0))
+    local width=math.max(min_w,math.min(max_w,est_w))
     local x,y
     if v.phase=="Shop" or v.phase=="BlindSelect" or v.phase=="Pack" or v.phase=="RoundEval" then
       x,y=12,12
@@ -486,14 +606,79 @@ function M.paint(d,v,w,h,cfg,hover_id)
       x=math.max(8,math.min(x,math.floor(w/scale-width-8)))
       y=math.max(8,max_bottom-height)
     end
+
+    local border_col=th.cue_border
+    if status=="ready" then
+      border_col=th.buy
+    elseif status=="abstained" or status=="offline" then
+      border_col=th.discard
+    elseif status=="auto" then
+      border_col=th.why_accent
+    end
+
     local panel_rect,box,text,add_hit,pill=make_panel(x,y,width,height)
-    box(0,2,width,height,6,th.shadow,alpha*0.8)
-    box(0,0,width,height,6,th.cue_border,alpha)
-    box(1.5,1.5,width-3,height-3,5,th.cue_body,alpha)
-    local help_w=20
-    local coach_w=width-help_w-6
-    pill("toggle",2,2,coach_w,height-4,"Coach",10,th.cue_body,th.play,th.cue_text)
-    pill("help",width-help_w-2,2,help_w,height-4,"?",10,th.header_bg,th.play,th.why_accent)
+    -- Outer drop shadow, status-tinted pill frame, and recessed inner trough
+    box(0,2,width,height,6,th.shadow,alpha*0.85)
+    box(0,0,width,height,6,border_col,alpha)
+    box(1.5,1.5,width-3,height-3,5,th.header_bg,alpha)
+
+    local py=2.5
+    local bh=height-5
+    local hx=width-help_w-2.5
+    pill("help",hx,py,help_w,bh,"?",compact and 9.5 or 10,th.body,th.play,th.why_accent)
+
+    local main_right=hx-2
+    if status=="auto" then
+      local px=hx-pause_w-2
+      pill("auto",px,py,pause_w,bh,"||",compact and 9 or 9.5,"#c97a16","#e08e24",th.white)
+      main_right=px-2
+    end
+
+    -- Raised clickable button face distinct from outer border & recessed trough
+    local mx=2.5
+    local main_w=math.max(40,main_right-mx)
+    local hov_main=(hover_id=="toggle")
+    local face_col=hov_main and th.play or th.body
+    local bevel_col=hov_main and th.play or th.bevel_top
+    box(mx,py,main_w,bh,4,bevel_col,text_a)
+    box(mx,py+1,main_w,bh-1,4,face_col,text_a)
+    add_hit("toggle",mx,py,main_w,bh)
+
+    -- Colorblind-safe vector status primitive (pure box() + safe ASCII '!' / 'A')
+    local ix=mx+5
+    local iy=py+math.floor((bh-10)/2)
+    if status=="ready" then
+      box(ix,iy,10,10,5,th.buy,text_a)
+      box(ix+2.5,iy+2.5,5,5,2.5,th.clear,text_a)
+    elseif status=="thinking" then
+      local step=math.floor((v.now or 0)*6)%3
+      local h1,h2,h3=4,9,6
+      if step==1 then h1,h2,h3=9,6,4
+      elseif step==2 then h1,h2,h3=6,4,9 end
+      box(ix+0.5,iy+(10-h1),2.2,h1,1,th.play,text_a)
+      box(ix+3.9,iy+(10-h2),2.2,h2,1,th.why_accent,text_a)
+      box(ix+7.3,iy+(10-h3),2.2,h3,1,th.play,text_a)
+    elseif status=="abstained" or status=="offline" then
+      box(ix,iy,10,10,2.5,th.discard,text_a)
+      text(ix,iy+0.5,"!",9,th.white,"center",10,text_a)
+    elseif status=="auto" then
+      box(ix,iy,10,10,2.5,th.why_accent,text_a)
+      text(ix,iy+0.5,"A",8.5,th.header_bg,"center",10,text_a)
+    else
+      -- Waiting / Idle: hollow vector ring
+      box(ix,iy,10,10,5,th.muted,text_a)
+      box(ix+2,iy+2,6,6,3,face_col,text_a)
+    end
+
+    -- Explicit ASCII 'v' expand chevron on right side of clickable pill
+    local chev_w=11
+    local chev_x=mx+main_w-chev_w-2
+    local lbl_x=ix+14
+    local lbl_w=math.max(24,chev_x-lbl_x-1)
+    local fs=compact and 9 or 9.5
+    local lbl_col=(status=="waiting") and th.cue_text or th.white
+    text(lbl_x,py+math.max(1,math.floor((bh-fs)/2)),label,fs,lbl_col,"left",lbl_w,text_a)
+    text(chev_x,py+math.max(1,math.floor((bh-9)/2)),"v",9,hov_main and th.white or th.muted,"center",chev_w,text_a)
     return {hitboxes=hitboxes,panel_rect=panel_rect}
   end
 

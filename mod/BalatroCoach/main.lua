@@ -131,7 +131,9 @@ local user_toggled_run=false
 local show_help=false
 local help_auto_opened=false
 local last_payload, last_response, last_native_raw, panel, pending_since
+local last_policy_status, engine_offline = nil, false
 local last_ui, last_phase
+local next_update=0
 local autoplay=false
 local auto_ready_at=nil
 local auto_last_sig=nil
@@ -152,6 +154,7 @@ end
 
 local function reset_state()
   last_payload=nil; last_response=nil; panel=nil; pending_since=nil
+  last_policy_status=nil; engine_offline=false
 end
 
 local function pause_autoplay(reason)
@@ -241,13 +244,20 @@ local function status()
     pending_since=nil
   end
   if policy then
+    last_policy_status=policy.status
+    engine_offline=(policy.status=="error")
     local best=(p.phase=="Playing") and S.best(p) or nil
-    panel=V.model(p,best,detail,policy)
+    local show_detail=detail or (visible and policy.status=="unsupported")
+    panel=V.model(p,best,show_detail,policy)
   elseif pending_since and (now-pending_since)<PENDING_GRACE then
     -- Suppress stale hints and fallback flicker while awaiting matching policy_hint.json.
+    last_policy_status=nil
+    engine_offline=false
     panel=nil
   else
     pending_since=nil
+    last_policy_status=nil
+    engine_offline=not use_native
     local best=(p.phase=="Playing") and S.best(p) or nil
     panel=V.model(p,best,detail,nil)
   end
@@ -282,7 +292,8 @@ local function action_toggle()
   dismiss_help()
   visible=not visible
   user_toggled_run=true
-  reset_state()
+  last_response=nil
+  next_update=0
 end
 
 local function action_detail()
@@ -290,7 +301,8 @@ local function action_detail()
   visible=true
   user_toggled_run=true
   detail=not detail
-  reset_state()
+  last_response=nil
+  next_update=0
 end
 
 local function action_autoplay()
@@ -418,7 +430,6 @@ local function draw_ui(model, hover_id)
 end
 
 local draw=love.draw
-local next_update=0
 love.draw=function(...)
   draw(...)
   -- Reset auto-show gate and autoplay when returning outside a run (e.g. main menu / game over).
@@ -456,13 +467,14 @@ love.draw=function(...)
     draw_ui(V.help(cfg), hover_id)
     return
   end
-  if not visible then
-    draw_ui(V.cue(phase), hover_id)
-    return
-  end
   local now=love.timer.getTime()
   if phase=="RoundEval" then
-    draw_ui(V.cash_out(make_draw_cfg()), hover_id)
+    local co=V.cash_out(make_draw_cfg())
+    if not visible then
+      draw_ui(V.cue(phase,{panel=co,now=now,autoplay_active=autoplay,autoplay_speed=cfg.autoplay_speed}), hover_id)
+    else
+      draw_ui(co, hover_id)
+    end
     local can_co = ok_e and E and type(E.can_exec)=="function" and E.can_exec(G, {action="Cash Out"}, "RoundEval")
     if autoplay and cfg.allow_exec~=false and can_co then
       local sig="RoundEval"
@@ -480,14 +492,27 @@ love.draw=function(...)
   end
   if last_payload==nil or (pending_since and N and N.is_available()) or now>=next_update then
     local ok=pcall(status); if not ok then reset_state() end
-    next_update=now+(pending_since and 0.04 or 0.125)
+    next_update=now+(pending_since and 0.04 or (visible and 0.125 or 0.25))
   end
-  if not panel then last_ui=nil; return end
-  draw_ui(panel, hover_id)
+  local cue_opts={
+    panel=panel,
+    pending=(pending_since~=nil),
+    offline=engine_offline,
+    abstained=(last_policy_status=="unsupported"),
+    now=now,
+    autoplay_active=autoplay,
+    autoplay_speed=cfg.autoplay_speed,
+  }
+  if not visible or not panel then
+    draw_ui(V.cue(phase, cue_opts), hover_id)
+  else
+    draw_ui(panel, hover_id)
+  end
   if autoplay and cfg.allow_exec~=false and not (G and G.CONTROLLER and G.CONTROLLER.locked) then
-    if panel.mode=="unsupported" or panel.mode=="fallback" or panel.mode=="unavailable" or panel.mode=="hint" then
+    if last_policy_status=="unsupported" or engine_offline
+        or (panel and (panel.mode=="unsupported" or panel.mode=="fallback" or panel.mode=="unavailable" or panel.mode=="hint")) then
       pause_autoplay("Coach Autoplay paused (abstained/unsupported)")
-    elseif (panel.mode=="policy" or panel.mode=="shop_policy" or panel.mode=="blind_select_policy" or panel.mode=="pack_policy")
+    elseif panel and (panel.mode=="policy" or panel.mode=="shop_policy" or panel.mode=="blind_select_policy" or panel.mode=="pack_policy")
         and panel.exec_choice and not pending_since and last_payload then
       local sig=last_payload
       if sig~=auto_last_sig or not auto_ready_at then
