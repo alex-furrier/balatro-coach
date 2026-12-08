@@ -45,9 +45,21 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install luajit
 
+      - name: Build native cdylib
+        if: runner.os != 'Windows'
+        run: cargo build --locked --lib
+
       - name: Run Lua mod tests
         if: runner.os != 'Windows'
         run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            export BALATRO_COACH_LIB="target/debug/libbalatro_coach.dylib"
+          else
+            export BALATRO_COACH_LIB="target/debug/libbalatro_coach.so"
+            export LD_LIBRARY_PATH="${PWD}/target/debug:${LD_LIBRARY_PATH:-}"
+          fi
           luajit tests/lua/test_public.lua
           luajit tests/lua/test_view.lua
           luajit tests/lua/test_exec.lua
+          luajit tests/lua/test_native.lua
+          luajit tests/lua/test_ffi.lua

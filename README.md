@@ -1,6 +1,6 @@
 # balatro-coach
 
-Standalone local AI strategy coach for **Balatro**, powered by the **SP320M** ONNX policy network and a **Steamodded** in-game HUD mod. Runs 100% locally with no Python runtime or network calls required during play.
+Standalone local AI strategy coach for **Balatro**, powered by the **SP320M** ONNX policy network running natively inside a **Steamodded** in-game HUD mod. Zero terminal, zero Python, and zero network calls required during play.
 
 ## Features
 
@@ -15,47 +15,24 @@ Standalone local AI strategy coach for **Balatro**, powered by the **SP320M** ON
   - `T` (or `F10`): Cycle UI theme
   - `H`: Toggle hotkey help
 
-## Model Weights (`balatro-coach-SP320M.onnx`)
+## 2-Step Install
 
-The ONNX policy weights are distributed separately from the OS binary archives due to file size:
+Requires [Steamodded](https://github.com/Steamodded/smods). Each release `.zip` is completely self-contained (Lua mod + native AI engine + `balatro-coach-SP320M.onnx` weights).
 
-1. Download `balatro-coach-SP320M.onnx` from the matching GitHub Release.
-2. Place it in the same folder as `balatro-coach-helper` (or set the `BALATRO_COACH_WEIGHTS=/path/to/balatro-coach-SP320M.onnx` environment variable).
-
-## Quick Start
-
-Install [Steamodded](https://github.com/Steamodded/smods), download your platform archive plus `balatro-coach-SP320M.onnx`, and copy `mod/BalatroCoach/` into Balatro's `Mods/` directory.
-
-### macOS (Apple Silicon)
-
-1. Extract `balatro-coach-<tag>-aarch64-apple-darwin.tar.gz` and place `balatro-coach-SP320M.onnx` in the extracted folder.
-2. Copy `mod/BalatroCoach` to `~/Library/Application Support/Balatro/Mods/BalatroCoach`.
-3. Start the helper before or alongside Balatro:
-   ```sh
-   ./launch_macos.sh
-   ```
-   (Targets `~/Library/Application Support/Balatro/BalatroCoach` automatically.)
-
-### Windows
-
-1. Extract `balatro-coach-<tag>-x86_64-pc-windows-msvc.zip` and place `balatro-coach-SP320M.onnx` in the extracted folder.
-2. Copy `mod\BalatroCoach` to `%APPDATA%\Balatro\Mods\BalatroCoach`.
-3. Start the helper in PowerShell:
-   ```powershell
-   .\launch_windows.ps1
-   ```
-   (Targets `%APPDATA%\Balatro\BalatroCoach` automatically.)
-
-### Linux & Steam Deck (Proton)
-
-1. Extract `balatro-coach-<tag>-x86_64-unknown-linux-gnu.tar.gz` and place `balatro-coach-SP320M.onnx` in the extracted folder.
-2. Copy `mod/BalatroCoach` into your Balatro `Mods/` folder:
+1. **Download** the single `.zip` for your OS from [GitHub Releases](https://github.com/alex-furrier/balatro-coach/releases):
+   - **Windows & Steam Deck (Proton)**: `BalatroCoach-<tag>-windows-x64.zip`
+   - **macOS (Apple Silicon)**: `BalatroCoach-<tag>-macos-arm64.zip`
+   - **Native Linux (x64)**: `BalatroCoach-<tag>-linux-x64.zip`
+2. **Unzip** `BalatroCoach/` into your Balatro `Mods/` folder and launch Balatro normally from Steam — no terminal, no Python, no second download:
+   - **Windows**: `%APPDATA%\Balatro\Mods\BalatroCoach`
    - **Steam Deck / Proton**: `~/.local/share/Steam/steamapps/compatdata/2379780/pfx/drive_c/users/steamuser/AppData/Roaming/Balatro/Mods/BalatroCoach`
+   - **macOS**: `~/Library/Application Support/Balatro/Mods/BalatroCoach`
    - **Native Linux (LÖVE)**: `~/.local/share/love/Balatro/Mods/BalatroCoach`
-3. Start the helper (auto-detects Steam Deck / Proton `compatdata/2379780` or native Linux):
-   ```sh
-   ./launch_linux_steamdeck.sh
-   ```
+
+> **macOS Gatekeeper note**: If macOS blocks the native library from a browser-downloaded `.zip`, clear the quarantine attribute once:
+> ```sh
+> xattr -dr com.apple.quarantine ~/Library/Application\ Support/Balatro/Mods/BalatroCoach
+> ```
 
 ## Building & Verifying from Source
 
@@ -74,7 +51,13 @@ Run the Lua mod suites directly:
 luajit tests/lua/test_public.lua
 luajit tests/lua/test_view.lua
 luajit tests/lua/test_exec.lua
+luajit tests/lua/test_native.lua
+luajit tests/lua/test_ffi.lua
 ```
+
+## Advanced / CLI Mode
+
+If you want external file-bridge mode or terminal logging instead of in-process native inference, build and run the standalone helper binary (`balatro-coach-helper`). Place `balatro-coach-SP320M.onnx` next to the binary (or set `BALATRO_COACH_WEIGHTS=/path/to/balatro-coach-SP320M.onnx`) and launch it with one of the scripts in `scripts/launchers/` (`launch_macos.sh`, `launch_windows.ps1`, or `launch_linux_steamdeck.sh`). When the mod does not find `BalatroCoach/native/` libraries, it falls back automatically to the file bridge.
 
 ## Project Docs
 

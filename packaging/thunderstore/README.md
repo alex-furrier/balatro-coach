@@ -1,6 +1,6 @@
 # Balatro Coach
 
-Standalone local AI strategy coach for Balatro powered by an SP320M ONNX policy network and Steamodded.
+Standalone local AI strategy coach for Balatro powered by an SP320M ONNX policy network running natively inside Steamodded. Zero terminal, zero Python, and zero second download.
 
 ## Features
 
@@ -9,11 +9,12 @@ Standalone local AI strategy coach for Balatro powered by an SP320M ONNX policy 
 - **Autoplay**: optional hands-free play with adjustable speed toggle.
 - **3 Balatro-native themes**: toggle themes with `T`; press `C` to show/hide, `Tab` for details, and `H` for help.
 
-## Setup
+## 2-Step Install
 
-1. Install **Steamodded** and this mod (`BalatroCoach/`).
-2. Download the matching OS archive (`balatro-coach-helper`) and `balatro-coach-SP320M.onnx` from the [GitHub Releases](https://github.com/alex-furrier/balatro-coach/releases).
-3. Place `balatro-coach-SP320M.onnx` next to `balatro-coach-helper` and run the included OS launcher script before or alongside Balatro.
+1. Install **Steamodded** and this self-contained mod package (includes the native Windows/Steam Deck AI engine and `balatro-coach-SP320M.onnx` weights).
+2. Ensure `BalatroCoach/` is in your Balatro `Mods/` folder and launch Balatro normally from Steam.
+
+For macOS (Apple Silicon) or native Linux builds, download the single OS `.zip` from [GitHub Releases](https://github.com/alex-furrier/balatro-coach/releases).
 
 ## Attribution
 

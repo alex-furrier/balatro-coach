@@ -16,92 +16,77 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  WEIGHTS_URL: https://github.com/alex-furrier/balatro-coach/releases/download/v0.0.1/balatro-coach-SP320M.onnx
+  WEIGHTS_SHA256: 17edd0094d122bfcb71865cb5eb795c397fdf70bf19c1156c1f00c46cf15bbce
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.pkg_os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
+            pkg_os: macos-arm64
             target: aarch64-apple-darwin
-            bin_ext: ''
-            archive: tar.gz
-            launcher: launch_macos.sh
-            dylib_glob: 'libonnxruntime*.dylib'
+            lib_name: libbalatro_coach.dylib
+            ort_glob: 'libonnxruntime*.dylib'
           - os: windows-latest
+            pkg_os: windows-x64
             target: x86_64-pc-windows-msvc
-            bin_ext: '.exe'
-            archive: zip
-            launcher: launch_windows.ps1
-            dylib_glob: 'onnxruntime*.dll'
+            lib_name: balatro_coach.dll
+            ort_glob: 'onnxruntime*.dll'
           - os: ubuntu-latest
+            pkg_os: linux-x64
             target: x86_64-unknown-linux-gnu
-            bin_ext: ''
-            archive: tar.gz
-            launcher: launch_linux_steamdeck.sh
-            dylib_glob: 'libonnxruntime*.so*'
+            lib_name: libbalatro_coach.so
+            ort_glob: 'libonnxruntime*.so*'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release helper
-        run: cargo build --release --locked --bin balatro-coach-helper
+      - name: Build native cdylib
+        run: cargo build --release --locked --lib
 
-      - name: Package OS archive (Unix)
+      - name: Stage native libraries (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-          TARGET: ${{ matrix.target }}
-          LAUNCHER: ${{ matrix.launcher }}
-          DYLIB_GLOB: ${{ matrix.dylib_glob }}
+          LIB_NAME: ${{ matrix.lib_name }}
+          ORT_GLOB: ${{ matrix.ort_glob }}
         run: |
           set -euo pipefail
-          STAGE="balatro-coach-${TAG}-${TARGET}"
-          mkdir -p "${STAGE}/mod" dist
-          cp target/release/balatro-coach-helper "${STAGE}/"
+          mkdir -p native-out
+          cp "target/release/${LIB_NAME}" native-out/
           shopt -s nullglob
-          for lib in target/release/${DYLIB_GLOB}; do
-            cp -a "$lib" "${STAGE}/"
+          for lib in target/release/${ORT_GLOB}; do
+            cp -a "$lib" native-out/
           done
           shopt -u nullglob
-          cp -r mod/BalatroCoach "${STAGE}/mod/"
-          cp "scripts/launchers/${LAUNCHER}" "${STAGE}/"
-          chmod +x "${STAGE}/balatro-coach-helper" "${STAGE}/${LAUNCHER}"
-          cp LICENSE THIRD_PARTY_NOTICES.md "${STAGE}/"
-          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
-      - name: Package OS archive (Windows)
+      - name: Stage native libraries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
-          TARGET: ${{ matrix.target }}
-          LAUNCHER: ${{ matrix.launcher }}
+          LIB_NAME: ${{ matrix.lib_name }}
+          ORT_GLOB: ${{ matrix.ort_glob }}
         run: |
           $ErrorActionPreference = "Stop"
-          $Stage = "balatro-coach-$($env:TAG)-$($env:TARGET)"
-          New-Item -ItemType Directory -Force -Path "$Stage\mod", "dist" | Out-Null
-          Copy-Item "target\release\balatro-coach-helper.exe" "$Stage\"
-          Get-ChildItem "target\release\onnxruntime*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
-            Copy-Item $_.FullName "$Stage\"
+          New-Item -ItemType Directory -Force -Path "native-out" | Out-Null
+          Copy-Item "target\release\$($env:LIB_NAME)" "native-out\"
+          Get-ChildItem "target\release\$($env:ORT_GLOB)" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "native-out\"
           }
-          Copy-Item -Recurse "mod\BalatroCoach" "$Stage\mod\"
-          Copy-Item "scripts\launchers\$($env:LAUNCHER)" "$Stage\"
-          Copy-Item "LICENSE", "THIRD_PARTY_NOTICES.md" "$Stage\"
-          Compress-Archive -Path "$Stage" -DestinationPath "dist\$Stage.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pkg-${{ matrix.target }}
-          path: dist/*
+          name: native-${{ matrix.pkg_os }}
+          path: native-out/*
 
   publish:
-    name: Package Thunderstore & Publish Release
+    name: Package Mod Zips & Publish Release
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -110,19 +95,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: native-libs
+          merge-multiple: false
 
-      - name: Package Thunderstore zip and SHA256SUMS
+      - name: Download and verify SP320M ONNX weights
+        run: |
+          set -euo pipefail
+          curl -fLsS -o balatro-coach-SP320M.onnx "${WEIGHTS_URL}"
+          echo "${WEIGHTS_SHA256}  balatro-coach-SP320M.onnx" | sha256sum -c -
+
+      - name: Package self-contained OS mod zips, Thunderstore zip, and SHA256SUMS
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          mkdir -p dist
+
+          for pkg_os in macos-arm64 windows-x64 linux-x64; do
+            STAGE="stage/${pkg_os}/BalatroCoach"
+            mkdir -p "${STAGE}/native"
+            cp -r mod/BalatroCoach/. "${STAGE}/"
+            cp -a "native-libs/native-${pkg_os}/." "${STAGE}/native/"
+            cp balatro-coach-SP320M.onnx "${STAGE}/native/"
+            cp LICENSE THIRD_PARTY_NOTICES.md "${STAGE}/"
+            (cd "stage/${pkg_os}" && zip -rq "../../dist/BalatroCoach-${TAG}-${pkg_os}.zip" BalatroCoach)
+          done
+
           TS_STAGE="thunderstore-stage"
           mkdir -p "${TS_STAGE}"
           cp packaging/thunderstore/manifest.json packaging/thunderstore/README.md packaging/thunderstore/icon.png "${TS_STAGE}/"
-          cp -r mod/BalatroCoach "${TS_STAGE}/"
+          cp -r stage/windows-x64/BalatroCoach "${TS_STAGE}/"
           (cd "${TS_STAGE}" && zip -rq "../dist/BalatroCoach-Thunderstore-${TAG}.zip" .)
+
           (cd dist && sha256sum * > SHA256SUMS.txt)
 
       - name: Publish GitHub Release
@@ -133,10 +137,15 @@ jobs:
           body: |
             ## Balatro Coach ${{ github.ref_name }}
 
-            ### Downloads
-            - **macOS (Apple Silicon)**: `balatro-coach-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz`
-            - **Windows (x64)**: `balatro-coach-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip`
-            - **Linux / Steam Deck (x64)**: `balatro-coach-${{ github.ref_name }}-x86_64-unknown-linux-gnu.tar.gz`
-            - **Thunderstore Mod Package**: `BalatroCoach-Thunderstore-${{ github.ref_name }}.zip`
+            Self-contained Steamodded mod bundles — includes Lua mod, native AI engine, and `balatro-coach-SP320M.onnx` weights. Zero terminal, zero Python, zero second download.
 
-            > **Model Weights**: `balatro-coach-SP320M.onnx` is uploaded separately to this release. Download it and place it next to `balatro-coach-helper` (or set `BALATRO_COACH_WEIGHTS`).
+            ### Downloads
+            - **Windows & Steam Deck (Proton)**: `BalatroCoach-${{ github.ref_name }}-windows-x64.zip`
+            - **macOS (Apple Silicon)**: `BalatroCoach-${{ github.ref_name }}-macos-arm64.zip`
+            - **Native Linux (x64)**: `BalatroCoach-${{ github.ref_name }}-linux-x64.zip`
+            - **Thunderstore Package (Windows / Steam Deck)**: `BalatroCoach-Thunderstore-${{ github.ref_name }}.zip`
+
+            ### Install
+            1. Download the `.zip` for your platform above.
+            2. Unzip `BalatroCoach/` into your Balatro `Mods/` folder and launch Balatro from Steam.
+               - **macOS Gatekeeper**: if macOS blocks the native library, run `xattr -dr com.apple.quarantine ~/Library/Application\ Support/Balatro/Mods/BalatroCoach`.
