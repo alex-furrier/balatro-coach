@@ -9,6 +9,10 @@ edition = "2021"
 rust-version = "1.88"
 description = "Standalone AI coach for Balatro powered by SP320M ONNX and Steamodded"
 
+[lib]
+name = "balatro_coach"
+crate-type = ["rlib", "cdylib"]
+
 [[bin]]
 name = "balatro-coach-helper"
 path = "src/main.rs"
