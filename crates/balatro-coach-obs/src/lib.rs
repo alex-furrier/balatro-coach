@@ -11,3 +11,4 @@ pub mod spec;
 pub mod subsets;
 pub mod tensors;
 pub mod wallstart;
+pub mod json_input;

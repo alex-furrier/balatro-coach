@@ -376,8 +376,43 @@ pub fn ante1_observation(p: PublicAnte1, config: EnvConfig) -> Result<EnvCore, S
 // vouchers, tags, consumables, decks & stakes. Strictly public & fail-closed.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+fn deserialize_rank_id<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum RankInput {
+        Int(i32),
+        Str(String),
+    }
+
+    match <RankInput as serde::Deserialize>::deserialize(deserializer)? {
+        RankInput::Int(n) if (2..=14).contains(&n) => Ok(n),
+        RankInput::Int(n) => Err(serde::de::Error::custom(format!("invalid rank id: {n}"))),
+        RankInput::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "ace" | "a" | "14" => Ok(14),
+            "king" | "k" | "13" => Ok(13),
+            "queen" | "q" | "12" => Ok(12),
+            "jack" | "j" | "11" => Ok(11),
+            "10" => Ok(10),
+            "9" => Ok(9),
+            "8" => Ok(8),
+            "7" => Ok(7),
+            "6" => Ok(6),
+            "5" => Ok(5),
+            "4" => Ok(4),
+            "3" => Ok(3),
+            "2" => Ok(2),
+            other => Err(serde::de::Error::custom(format!("invalid rank string: {other}"))),
+        },
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicCard {
+    #[serde(alias = "rank", deserialize_with = "deserialize_rank_id")]
     pub id: i32,
     pub suit: String,
     pub enhancement: Option<String>,
@@ -390,7 +425,25 @@ pub struct PublicCard {
     pub visible: bool,
 }
 
-#[derive(Debug, Clone)]
+impl Default for PublicCard {
+    fn default() -> Self {
+        Self {
+            id: 2,
+            suit: "Spades".into(),
+            enhancement: None,
+            edition: None,
+            seal: None,
+            perma_bonus: 0.0,
+            debuffed: false,
+            played_this_ante: false,
+            forced_selection: false,
+            visible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicJoker {
     pub key: String,
     pub edition: Option<String>,
@@ -412,14 +465,16 @@ pub struct PublicJoker {
     pub to_do_hand: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicConsumable {
     pub key: String,
     pub edition: Option<String>,
     pub sell_value: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicHandLevel {
     pub name: String,
     pub level: u32,
@@ -430,7 +485,22 @@ pub struct PublicHandLevel {
     pub visible: bool,
 }
 
-#[derive(Debug)]
+impl Default for PublicHandLevel {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            level: 1,
+            chips: 0.0,
+            mult: 0.0,
+            played: 0,
+            played_this_round: 0,
+            visible: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicPlaying {
     pub ante: i32,
     pub round: u32,
@@ -492,6 +562,73 @@ pub struct PublicPlaying {
     pub orbital_big: Option<String>,
     pub unlocked: Vec<String>,
     pub discovered: Vec<String>,
+}
+
+impl Default for PublicPlaying {
+    fn default() -> Self {
+        Self {
+            ante: 1,
+            round: 1,
+            deck: "b_red".into(),
+            stake: 1,
+            blind: "bl_small".into(),
+            blind_states: ["Current".into(), "Upcoming".into(), "Upcoming".into()],
+            chips: 0.0,
+            requirement: 300.0,
+            blind_dollars: None,
+            blind_triggered: false,
+            blind_disabled: false,
+            eye_hands: Vec::new(),
+            mouth_only: None,
+            hands_left: 4,
+            discards_left: 3,
+            hands_played: 0,
+            discards_used: 0,
+            hand_limit: 8,
+            joker_limit: 5,
+            consumable_limit: 2,
+            money: 4.0,
+            bankrupt_at: 0.0,
+            interest_cap: 25.0,
+            interest_amount: 1.0,
+            reroll_cost: 5.0,
+            free_rerolls: 0,
+            hands_played_total: 0,
+            unused_discards: 0,
+            skips: 0,
+            temp_handsize: 0,
+            ecto_minus: 0,
+            prob_normal: 1.0,
+            tarot_used: 0,
+            planets_used: 0,
+            spectral_used: 0,
+            last_hand_played: None,
+            most_played: None,
+            last_tarot_planet: None,
+            boss_rerolled: false,
+            idol_card: None,
+            mail_rank: None,
+            ancient_suit: None,
+            castle_suit: None,
+            hand: Vec::new(),
+            discarded: Vec::new(),
+            deck_count: 0,
+            deck_cards: None,
+            starting_deck_size: None,
+            jokers: Vec::new(),
+            consumables: Vec::new(),
+            vouchers: Vec::new(),
+            tags: Vec::new(),
+            hand_levels: Vec::new(),
+            boss: "bl_hook".into(),
+            small_tag: "tag_uncommon".into(),
+            big_tag: "tag_rare".into(),
+            orbital_small: None,
+            orbital_big: None,
+            unlocked: Vec::new(),
+            discovered: Vec::new(),
+        }
+    }
 }
 
 fn parse_any_hand_type(s: &str) -> Result<HandType, String> {
@@ -1084,7 +1221,8 @@ pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCor
 // Strictly public & fail-closed on unknown/modded items.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicShopCard {
     pub key: String,
     pub cost: i64,
@@ -1098,20 +1236,23 @@ pub struct PublicShopCard {
     pub to_do_hand: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicShopVoucher {
     pub key: String,
     pub cost: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicShopBooster {
     pub key: String,
     pub cost: i64,
     pub couponed: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicShop {
     pub ante: i32,
     pub round: u32,
@@ -1165,6 +1306,65 @@ pub struct PublicShop {
     pub shop_vouchers: Vec<PublicShopVoucher>,
     pub shop_boosters: Vec<PublicShopBooster>,
     pub current_voucher: Option<String>,
+}
+
+impl Default for PublicShop {
+    fn default() -> Self {
+        Self {
+            ante: 1,
+            round: 1,
+            deck: "b_red".into(),
+            stake: 1,
+            blind_states: ["Current".into(), "Upcoming".into(), "Upcoming".into()],
+            hands_left: 4,
+            discards_left: 3,
+            hand_limit: 8,
+            joker_limit: 5,
+            consumable_limit: 2,
+            money: 4.0,
+            bankrupt_at: 0.0,
+            interest_cap: 25.0,
+            interest_amount: 1.0,
+            reroll_cost: 5.0,
+            free_rerolls: 0,
+            hands_played_total: 0,
+            unused_discards: 0,
+            skips: 0,
+            temp_handsize: 0,
+            ecto_minus: 0,
+            prob_normal: 1.0,
+            tarot_used: 0,
+            planets_used: 0,
+            spectral_used: 0,
+            last_hand_played: None,
+            most_played: None,
+            last_tarot_planet: None,
+            boss_rerolled: false,
+            idol_card: None,
+            mail_rank: None,
+            ancient_suit: None,
+            castle_suit: None,
+            deck_count: 0,
+            deck_cards: None,
+            starting_deck_size: None,
+            jokers: Vec::new(),
+            consumables: Vec::new(),
+            vouchers: Vec::new(),
+            tags: Vec::new(),
+            hand_levels: Vec::new(),
+            boss: "bl_hook".into(),
+            small_tag: "tag_uncommon".into(),
+            big_tag: "tag_rare".into(),
+            orbital_small: None,
+            orbital_big: None,
+            unlocked: Vec::new(),
+            discovered: Vec::new(),
+            shop_cards: Vec::new(),
+            shop_vouchers: Vec::new(),
+            shop_boosters: Vec::new(),
+            current_voucher: None,
+        }
+    }
 }
 
 pub fn shop_observation(p: PublicShop, config: EnvConfig) -> Result<EnvCore, String> {
@@ -1573,8 +1773,10 @@ fn build_shop_state(
 // Retcon), plus Sell Joker / Sell Consumable / Use Consumable if legal.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicBlindSelect {
+    #[serde(flatten)]
     pub shop_base: PublicShop,
 }
 
@@ -1607,7 +1809,8 @@ pub fn blind_select_observation(p: PublicBlindSelect, config: EnvConfig) -> Resu
 // Strictly public & fail-closed on unknown/modded pack or card keys.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicPackCard {
     pub key: String,
     pub edition: Option<String>,
@@ -1620,8 +1823,10 @@ pub struct PublicPackCard {
     pub to_do_hand: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 pub struct PublicPack {
+    #[serde(flatten)]
     pub shop_base: PublicShop,
     pub pack_key: String,
     pub pack_choices_left: u32,
