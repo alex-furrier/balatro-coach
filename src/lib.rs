@@ -1,4 +1,7 @@
-//! Terminal-independent state and updates for the starter counter.
+//! Terminal-independent state and updates for the starter counter, plus ONNX advisor.
+
+pub mod advisor;
+pub mod onnx_policy;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Counter {

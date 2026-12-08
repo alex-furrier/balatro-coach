@@ -39,24 +39,24 @@ pub const OBS_TENSOR_NAMES: [&str; 25] = [
     "x5_id",
 ];
 
-/// Action type indices matching `balatro-env` / SP320M.
-pub const ACTION_SELECT_BLIND: usize = 0;
-pub const ACTION_SKIP_BLIND: usize = 1;
-pub const ACTION_REROLL_BOSS: usize = 2;
-pub const ACTION_PLAY: usize = 3;
-pub const ACTION_DISCARD: usize = 4;
-pub const ACTION_SELL_JOKER: usize = 5;
-pub const ACTION_SELL_CONSUMABLE: usize = 6;
-pub const ACTION_USE_CONSUMABLE: usize = 7;
-pub const ACTION_BUY_SHOP: usize = 8;
-pub const ACTION_BUY_AND_USE: usize = 9;
-pub const ACTION_OPEN_PACK: usize = 10;
-pub const ACTION_REROLL_SHOP: usize = 11;
-pub const ACTION_PICK_PACK: usize = 12;
-pub const ACTION_SKIP_PACK: usize = 13;
-pub const ACTION_CASH_OUT: usize = 14;
-pub const ACTION_NEXT_ROUND: usize = 15;
-pub const ACTION_MOVE_JOKER: usize = 16;
+/// Action type indices matching `balatro-env` / SP320M (`crate::spec::A_*`).
+pub const ACTION_SELECT_BLIND: usize = crate::spec::A_SELECT_BLIND;
+pub const ACTION_SKIP_BLIND: usize = crate::spec::A_SKIP_BLIND;
+pub const ACTION_PLAY: usize = crate::spec::A_PLAY;
+pub const ACTION_DISCARD: usize = crate::spec::A_DISCARD;
+pub const ACTION_SELL_JOKER: usize = crate::spec::A_SELL_JOKER;
+pub const ACTION_SELL_CONSUMABLE: usize = crate::spec::A_SELL_CONSUMABLE;
+pub const ACTION_USE_CONSUMABLE: usize = crate::spec::A_USE_CONSUMABLE;
+pub const ACTION_MOVE_JOKER: usize = crate::spec::A_MOVE_JOKER;
+pub const ACTION_BUY_SHOP: usize = crate::spec::A_BUY;
+pub const ACTION_BUY_AND_USE: usize = crate::spec::A_BUY_AND_USE;
+pub const ACTION_REROLL_SHOP: usize = crate::spec::A_REROLL;
+pub const ACTION_OPEN_PACK: usize = crate::spec::A_OPEN_PACK;
+pub const ACTION_PICK_PACK: usize = crate::spec::A_PICK_PACK_CARD;
+pub const ACTION_SKIP_PACK: usize = crate::spec::A_SKIP_PACK;
+pub const ACTION_CASH_OUT: usize = crate::spec::A_CASH_OUT;
+pub const ACTION_NEXT_ROUND: usize = crate::spec::A_END_SHOP;
+pub const ACTION_REROLL_BOSS: usize = crate::spec::A_REROLL_BOSS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorDtype {
