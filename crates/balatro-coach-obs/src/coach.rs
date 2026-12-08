@@ -649,6 +649,13 @@ fn parse_any_hand_type(s: &str) -> Result<HandType, String> {
     }
 }
 
+fn parse_optional_hand_type(opt: Option<&str>) -> Result<Option<HandType>, String> {
+    match opt {
+        None | Some("") => Ok(None),
+        Some(s) => Ok(Some(parse_any_hand_type(s)?)),
+    }
+}
+
 fn parse_enhancement(s: Option<&str>) -> Result<Enhancement, String> {
     match s {
         None | Some("") | Some("c_base") => Ok(Enhancement::None),
@@ -934,32 +941,30 @@ pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCor
         return Err("blind_states inconsistent with active blind".into());
     }
 
-    // Validate visible skip tags & optional Orbital hands
+    // Validate visible skip tags & optional Orbital hands.
+    // Note: in vanilla Balatro's post-boss Shop, the next ante's blind_tags are
+    // rolled before G.GAME.orbital_choices[ante] is populated (which happens on
+    // BlindSelect / Run Info UI creation). Accept missing orbital_small /
+    // orbital_big gracefully while still failing closed on invalid hand names.
     for t in [&p.small_tag, &p.big_tag] {
         if !catalog::tag_keys().contains(&t.as_str()) {
             return Err(format!("invalid visible tag: {t}"));
         }
     }
     let orb_small = if p.small_tag == "tag_orbital" {
-        let name = p
-            .orbital_small
-            .as_deref()
-            .ok_or("missing public orbital_small hand for Orbital tag")?;
-        Some(parse_any_hand_type(name)?)
+        parse_optional_hand_type(p.orbital_small.as_deref())?
     } else {
         None
     };
     let orb_big = if p.big_tag == "tag_orbital" {
-        let name = p
-            .orbital_big
-            .as_deref()
-            .ok_or("missing public orbital_big hand for Orbital tag")?;
-        Some(parse_any_hand_type(name)?)
+        parse_optional_hand_type(p.orbital_big.as_deref())?
     } else {
         None
     };
 
-    // Parse hand & discarded cards (fail closed on any face-down or unknown modifier)
+    // Parse hand & discarded cards (fail closed on any face-down card in hand or unknown modifier).
+    // Cards dealt face-down (wheel_flipped) and discarded unseen are excluded from the known
+    // discard pile distribution (matching obs_r5.rs) rather than causing round-long abstention.
     if p.hand.is_empty() {
         return Err("hand cannot be empty".into());
     }
@@ -969,6 +974,9 @@ pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCor
     }
     let mut discarded = Vec::with_capacity(p.discarded.len());
     for c in &p.discarded {
+        if !c.visible {
+            continue;
+        }
         discarded.push(parse_public_card(c, "discard")?);
     }
 
@@ -1042,23 +1050,15 @@ pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCor
         parsed_levels.push((ht, hl));
     }
 
-    let last_hand = match &p.last_hand_played {
-        None => None,
-        Some(s) => Some(parse_any_hand_type(s)?),
-    };
-    let most_played = match &p.most_played {
-        None => HandType::HighCard,
-        Some(s) => parse_any_hand_type(s)?,
-    };
+    let last_hand = parse_optional_hand_type(p.last_hand_played.as_deref())?;
+    let most_played = parse_optional_hand_type(p.most_played.as_deref())?
+        .unwrap_or(HandType::HighCard);
     let mut eye_mask = [false; 12];
     for name in &p.eye_hands {
         let ht = parse_any_hand_type(name)?;
         eye_mask[ht.index()] = true;
     }
-    let mouth_only = match &p.mouth_only {
-        None => None,
-        Some(s) => Some(parse_any_hand_type(s)?),
-    };
+    let mouth_only = parse_optional_hand_type(p.mouth_only.as_deref())?;
     let idol_card = match &p.idol_card {
         None => None,
         Some((id, suit)) => Some((*id, parse_suit(suit)?)),
@@ -1172,10 +1172,11 @@ pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCor
     core.game.round_eval_dollars = 0.0;
 
     if orb_small.is_some() || orb_big.is_some() {
+        let fallback = core.game.orbital_choices_shown();
         core.game.pin_orbital_choices([
-            orb_small.unwrap_or(HandType::HighCard),
-            orb_big.unwrap_or(HandType::HighCard),
-            HandType::HighCard,
+            orb_small.unwrap_or(fallback[0]),
+            orb_big.unwrap_or(fallback[1]),
+            fallback[2],
         ]);
     }
 
@@ -1412,20 +1413,12 @@ pub fn shop_observation(p: PublicShop, config: EnvConfig) -> Result<EnvCore, Str
         }
     }
     let orb_small = if p.small_tag == "tag_orbital" {
-        let name = p
-            .orbital_small
-            .as_deref()
-            .ok_or("missing public orbital_small hand for Orbital tag")?;
-        Some(parse_any_hand_type(name)?)
+        parse_optional_hand_type(p.orbital_small.as_deref())?
     } else {
         None
     };
     let orb_big = if p.big_tag == "tag_orbital" {
-        let name = p
-            .orbital_big
-            .as_deref()
-            .ok_or("missing public orbital_big hand for Orbital tag")?;
-        Some(parse_any_hand_type(name)?)
+        parse_optional_hand_type(p.orbital_big.as_deref())?
     } else {
         None
     };
@@ -1485,14 +1478,9 @@ pub fn shop_observation(p: PublicShop, config: EnvConfig) -> Result<EnvCore, Str
         parsed_levels.push((ht, hl));
     }
 
-    let last_hand = match &p.last_hand_played {
-        None => None,
-        Some(s) => Some(parse_any_hand_type(s)?),
-    };
-    let most_played = match &p.most_played {
-        None => HandType::HighCard,
-        Some(s) => parse_any_hand_type(s)?,
-    };
+    let last_hand = parse_optional_hand_type(p.last_hand_played.as_deref())?;
+    let most_played = parse_optional_hand_type(p.most_played.as_deref())?
+        .unwrap_or(HandType::HighCard);
     let idol_card = match &p.idol_card {
         None => None,
         Some((id, suit)) => Some((*id, parse_suit(suit)?)),
@@ -1613,10 +1601,11 @@ pub fn shop_observation(p: PublicShop, config: EnvConfig) -> Result<EnvCore, Str
     core.game.castle_suit = castle_suit;
 
     if orb_small.is_some() || orb_big.is_some() {
+        let fallback = core.game.orbital_choices_shown();
         core.game.pin_orbital_choices([
-            orb_small.unwrap_or(HandType::HighCard),
-            orb_big.unwrap_or(HandType::HighCard),
-            HandType::HighCard,
+            orb_small.unwrap_or(fallback[0]),
+            orb_big.unwrap_or(fallback[1]),
+            fallback[2],
         ]);
     }
 

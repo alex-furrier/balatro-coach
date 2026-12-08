@@ -1224,9 +1224,8 @@ impl Game {
     /// shop at env revision 5) without touching the RNG: the blind-select screen that follows finds
     /// them stored and draws nothing. For fair what-if worlds, whose RNG is re-seeded.
     pub fn pin_orbital_choices(&mut self, hands: [HandType; 3]) {
-        if self.orbital_ante == self.ante {
-            return;
-        }
+        self.orbital_choices = hands;
+        self.orbital_ante = self.ante;
         if let Some(e) = self.orbital_history.iter_mut().find(|(a, _)| *a == self.ante) {
             e.1 = hands;
         } else {

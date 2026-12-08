@@ -362,3 +362,98 @@ fn lua_v4_pack_phase_wire_format() {
     assert_all_tensors_finite(&bundle);
     assert!(bundle.masks.pack_mask.iter().any(|&legal| legal));
 }
+
+#[test]
+fn orbital_tag_post_boss_shop_without_orbital_hand_does_not_abstain() {
+    // Reproduces the live dogfood bug: in vanilla Balatro's post-boss Shop,
+    // Ante N+1's blind_tags (including tag_orbital) are rolled before
+    // G.GAME.orbital_choices[ante] is populated on BlindSelect UI creation.
+    let payload = json!({
+        "schema": "public-state/v4",
+        "phase": "Shop",
+        "ante": 2,
+        "round": 3,
+        "stake": 1,
+        "blind_states": ["Upcoming", "Upcoming", "Upcoming"],
+        "money": 12,
+        "deck": "b_red",
+        "deck_count": 52,
+        "levels": lua_v4_levels(),
+        "opening": {
+            "boss": "bl_hook",
+            "small_tag": "tag_uncommon",
+            "big_tag": "tag_orbital",
+            "unlocked": [],
+            "discovered": []
+        },
+        "shop_cards": [{"key": "j_joker", "cost": 2}],
+        "shop_vouchers": [{"key": "v_overstock_norm", "cost": 10}],
+        "shop_boosters": [{"key": "p_arcana_normal_1", "cost": 4}]
+    });
+
+    let bundle = build_from_public_json(&payload)
+        .expect("post-boss Shop with Orbital big_tag and missing orbital_big must not abstain");
+    assert_eq!(bundle.phase, CoachPhase::Shop);
+    assert_eq!(bundle.env.game.tag_big, "tag_orbital");
+    assert_all_tensors_finite(&bundle);
+
+    // Invalid orbital_big hand string must still fail closed.
+    let mut bad = payload.clone();
+    bad["opening"]["orbital_big"] = json!("Not A Poker Hand");
+    assert!(build_from_public_json(&bad).is_err());
+}
+
+#[test]
+fn wheel_flipped_hidden_discard_does_not_abstain_while_hidden_hand_fails_closed() {
+    let payload = json!({
+        "schema": "public-state/v4",
+        "phase": "Playing",
+        "ante": 2,
+        "round": 4,
+        "stake": 1,
+        "blind": "bl_wheel",
+        "boss": "bl_wheel",
+        "blind_states": ["Defeated", "Defeated", "Current"],
+        "requirement": 1600,
+        "chips": 0,
+        "hands_left": 4,
+        "discards_left": 2,
+        "deck": "b_red",
+        "deck_count": 46,
+        "deck_cards": (0..46).map(|i| json!({
+            "visible": true,
+            "rank": match (i % 13) + 2 { 14 => "Ace", 13 => "King", 12 => "Queen", 11 => "Jack", 10 => "10", 9 => "9", 8 => "8", 7 => "7", 6 => "6", 5 => "5", 4 => "4", 3 => "3", _ => "2" },
+            "suit": match i / 13 { 0 => "Spades", 1 => "Hearts", 2 => "Clubs", _ => "Diamonds" }
+        })).collect::<Vec<_>>(),
+        "cards": [
+            {"visible": true, "rank": "Ace", "suit": "Spades"},
+            {"visible": true, "rank": "King", "suit": "Spades"},
+            {"visible": true, "rank": "Queen", "suit": "Hearts"},
+            {"visible": true, "rank": "Jack", "suit": "Hearts"},
+            {"visible": true, "rank": "10", "suit": "Diamonds"}
+        ],
+        "discarded": [
+            {"hidden": true, "visible": false}
+        ],
+        "levels": lua_v4_levels(),
+        "opening": {
+            "boss": "bl_wheel",
+            "small_tag": "tag_orbital",
+            "big_tag": "tag_orbital",
+            "orbital_small": "Flush",
+            "orbital_big": "Pair",
+            "unlocked": [],
+            "discovered": []
+        }
+    });
+
+    let bundle = build_from_public_json(&payload)
+        .expect("wheel-flipped hidden discard must not cause abstention");
+    assert_eq!(bundle.phase, CoachPhase::Playing);
+    assert_all_tensors_finite(&bundle);
+
+    // Face-down card in active hand must still fail closed.
+    let mut hidden_hand = payload.clone();
+    hidden_hand["cards"][0] = json!({"visible": false});
+    assert!(build_from_public_json(&hidden_hand).is_err());
+}

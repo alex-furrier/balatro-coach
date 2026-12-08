@@ -97,6 +97,19 @@ assert(pbs and pbs.schema=="public-state/v4" and pbs.phase=="BlindSelect")
 assert(pbs.blind_states[1]=="Defeated" and pbs.blind_states[2]=="Select" and pbs.blind_states[3]=="Upcoming")
 assert(pbs.opening and pbs.opening.boss and pbs.opening.small_tag and pbs.opening.big_tag)
 
+-- Verify Orbital Tag extraction from orbital_choices and blind_select_opts fallback
+g.GAME.round_resets.ante = 2
+g.GAME.round_resets.blind_tags = {Small="tag_orbital", Big="tag_orbital"}
+g.GAME.orbital_choices = {[2] = {Small="Flush"}}
+g.blind_select_opts = {big = {tag = {ability = {orbital_hand = "Full House"}}}}
+local pbs_orb = P.snapshot(g)
+assert(pbs_orb and pbs_orb.opening.small_tag=="tag_orbital" and pbs_orb.opening.big_tag=="tag_orbital")
+assert(pbs_orb.opening.orbital_small=="Flush" and pbs_orb.opening.orbital_big=="Full House")
+g.blind_select_opts = nil
+g.GAME.orbital_choices = nil
+g.GAME.round_resets.ante = 1
+g.GAME.round_resets.blind_tags = {Small="tag_rare", Big="tag_double"}
+
 -- Verify Booster Pack phase snapshots (TAROT_PACK, BUFFOON_PACK, STANDARD_PACK, SMODS_BOOSTER_OPENED)
 g.STATES.TAROT_PACK = 999
 g.STATES.PLANET_PACK = 15

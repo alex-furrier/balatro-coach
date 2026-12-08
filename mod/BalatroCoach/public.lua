@@ -113,7 +113,7 @@ local function joker_entry(c, dollars)
     eternal = not not ab.eternal,
     perishable = not not ab.perishable,
     rental = not not ab.rental,
-    perish_tally = type(ab.perish_tally) == "number" and ab.perish_tally or 0,
+    perish_tally = type(ab.perish_tally) == "number" and math.max(0, math.floor(ab.perish_tally)) or 0,
     debuffed = not not c.debuff,
     sell_value = type(c.sell_cost) == "number" and c.sell_cost or nil,
     pinned = not not c.pinned,
@@ -290,7 +290,7 @@ local function populate_shared(g, p)
   p.hands_played_total = game.hands_played or 0
   p.unused_discards = game.unused_discards or 0
   p.skips = game.skips or 0
-  p.temp_handsize = rr.temp_handsize or 0
+  p.temp_handsize = type(rr.temp_handsize) == "number" and math.max(0, math.floor(rr.temp_handsize)) or 0
   p.ecto_minus = game.ecto_minus or 0
   p.prob_normal = game.probabilities and game.probabilities.normal or 1
   p.last_hand_played = game.last_hand_played
@@ -366,14 +366,34 @@ local function populate_shared(g, p)
   local function key_of(x)
     if type(x) == "string" then return x elseif type(x) == "table" then return x.key end
   end
-  if rr.blind_choices and rr.blind_tags and g.P_CENTERS then
+  local function orbital_hand_for(slot)
     local orb = game.orbital_choices and game.orbital_choices[ante]
+    if type(orb) == "table" and type(orb[slot]) == "string" and #orb[slot] > 0 then
+      return orb[slot]
+    end
+    local raw_tag = rr.blind_tags and rr.blind_tags[slot]
+    if type(raw_tag) == "table" and type(raw_tag.ability) == "table"
+        and type(raw_tag.ability.orbital_hand) == "string" and #raw_tag.ability.orbital_hand > 0 then
+      return raw_tag.ability.orbital_hand
+    end
+    local bs_key = slot == "Small" and "small" or (slot == "Big" and "big" or nil)
+    local opt = bs_key and g.blind_select_opts and g.blind_select_opts[bs_key]
+    if type(opt) == "table" then
+      local tag_obj = opt.tag or (opt.config and opt.config.tag)
+      if type(tag_obj) == "table" and type(tag_obj.ability) == "table"
+          and type(tag_obj.ability.orbital_hand) == "string" and #tag_obj.ability.orbital_hand > 0 then
+        return tag_obj.ability.orbital_hand
+      end
+    end
+    return nil
+  end
+  if rr.blind_choices and rr.blind_tags and g.P_CENTERS then
     local o = {
       boss = key_of(rr.blind_choices.Boss),
       small_tag = key_of(rr.blind_tags.Small),
       big_tag = key_of(rr.blind_tags.Big),
-      orbital_small = orb and orb.Small or nil,
-      orbital_big = orb and orb.Big or nil,
+      orbital_small = orbital_hand_for("Small"),
+      orbital_big = orbital_hand_for("Big"),
       unlocked = {},
       discovered = {},
     }
