@@ -34,6 +34,12 @@ Requires [Steamodded](https://github.com/Steamodded/smods). Each release `.zip` 
 > xattr -dr com.apple.quarantine ~/Library/Application\ Support/Balatro/Mods/BalatroCoach
 > ```
 
+> **macOS (Apple Silicon) Steam Launch Option**: Steam for macOS (`steam_osx`) runs under Rosetta (`x86_64`), so launching Balatro's universal binary from Steam inherits `x86_64` and fails to inject an `arm64` `liblovely.dylib`. To keep launching from Steam's **Play** button as native `arm64`, set Balatro's **Launch Options** in Steam (**Properties → General → Launch Options**) to break out of Rosetta (replacing the path with your `liblovely.dylib` location):
+> ```sh
+> /usr/bin/arch -arm64 /bin/sh -c 'DYLD_INSERT_LIBRARIES="/path/to/liblovely.dylib" exec "$1/Contents/MacOS/love"' -- %command%
+> ```
+> Alternatively, launch modded Balatro through **Balatro Mod Manager** or Lovely's `run_lovely_macos.sh` script.
+
 ## Building & Verifying from Source
 
 Requires Rust 1.88+ and Python 3.11+ (plus `luajit` for the Lua mod test suites):
