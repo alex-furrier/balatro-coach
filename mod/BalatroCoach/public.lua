@@ -56,7 +56,10 @@ end
 
 local function hand_card(c)
   if c.facing ~= "front" or (c.ability and c.ability.wheel_flipped) then
-    return {visible = false}
+    return {
+      visible = false,
+      forced_selection = not not (c.ability and c.ability.forced_selection),
+    }
   end
   return public_card_fields(c, true)
 end

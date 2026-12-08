@@ -26,11 +26,11 @@ local function need_fn(F, name)
   return nil, "G.FUNCS." .. name .. " unavailable"
 end
 
-local function check_card(area, slot, item_key, label)
+local function check_card(area, slot, item_key, label, allow_face_down)
   if not is_pos_int(slot) then return nil, "invalid " .. label .. " slot" end
   local card = area and area.cards and area.cards[slot]
   if not card then return nil, label .. " slot out of range: " .. tostring(slot) end
-  if is_face_down(card) then return nil, "face-down " .. label .. " card" end
+  if not allow_face_down and is_face_down(card) then return nil, "face-down " .. label .. " card" end
   local key = card.config and card.config.center and card.config.center.key
   if type(item_key) == "string" and #item_key > 0 and key ~= nil and key ~= item_key then
     return nil, "item_key mismatch: expected " .. item_key .. ", got " .. tostring(key)
@@ -49,7 +49,7 @@ local function check_hand_slots(G, slots)
     if not is_pos_int(idx) then return nil, "invalid hand slot: " .. tostring(idx) end
     if seen[idx] then return nil, "duplicate hand slot: " .. tostring(idx) end
     seen[idx] = true
-    local card, err = check_card(h, idx, nil, "hand")
+    local card, err = check_card(h, idx, nil, "hand", true)
     if not card then return nil, err end
     cards[#cards + 1] = card
   end
@@ -136,6 +136,7 @@ local function plan_exec(G, choice, expected_phase)
   end
   if SIMPLE[act] then
     if phase ~= SIMPLE[act][1] then return nil, act .. " requires " .. SIMPLE[act][1] end
+    if act == "Next Round" and G.STATE_COMPLETE == false then return nil, "shop still animating" end
     local fn, err = need_fn(F, SIMPLE[act][2])
     return fn and function() fn(nil) end or nil, err
   end

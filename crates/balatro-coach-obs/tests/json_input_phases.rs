@@ -452,8 +452,17 @@ fn wheel_flipped_hidden_discard_does_not_abstain_while_hidden_hand_fails_closed(
     assert_eq!(bundle.phase, CoachPhase::Playing);
     assert_all_tensors_finite(&bundle);
 
-    // Face-down card in active hand must still fail closed.
+    // Face-down card in active hand (e.g. The Wheel / House / Fish / Mark) is supported
+    // natively via `card.face_down = true` when `deck_cards` is provided (zero identity leaked).
     let mut hidden_hand = payload.clone();
     hidden_hand["cards"][0] = json!({"visible": false});
-    assert!(build_from_public_json(&hidden_hand).is_err());
+    let hidden_bundle = build_from_public_json(&hidden_hand)
+        .expect("face-down hand card with deck_cards should build leak-free observation");
+    assert!(hidden_bundle.env.game.hand[0].face_down);
+    assert_all_tensors_finite(&hidden_bundle);
+
+    // Without deck_cards, hidden hand card still fails closed (cannot reconcile standard 52).
+    let mut hidden_no_deck = hidden_hand.clone();
+    hidden_no_deck.as_object_mut().unwrap().remove("deck_cards");
+    assert!(build_from_public_json(&hidden_no_deck).is_err());
 }

@@ -135,6 +135,7 @@ local last_policy_status, engine_offline = nil, false
 local last_issue_log_key = nil
 local last_ui, last_phase
 local next_update=0
+local was_locked=false
 local autoplay=false
 local auto_ready_at=nil
 local auto_last_sig=nil
@@ -186,7 +187,18 @@ end
 local function e2e_finish(code, reason)
   if not e2e or e2e.exiting then return end
   e2e.exiting=true
-  e2e_log({event="exit", code=code, reason=tostring(reason or ""), moves=e2e.moves})
+  local rr=G and G.GAME and G.GAME.round_resets
+  e2e_log({
+    event="exit",
+    code=code,
+    reason=tostring(reason or ""),
+    seed=e2e.seed,
+    moves=e2e.moves,
+    ante=rr and rr.ante or nil,
+    round=G and G.GAME and G.GAME.round or nil,
+    money=G and G.GAME and G.GAME.dollars or nil,
+    won=G and G.GAME and G.GAME.won and true or false,
+  })
   if love and love.event and type(love.event.quit)=="function" then
     love.event.quit(code)
   end
@@ -355,7 +367,13 @@ local function status()
       last_issue_log_key=key
       sendInfoMessage("Policy "..kind.." ("..tostring(p.phase).."): "..msg, "COACH")
       if e2e and e2e.started and not e2e.exiting then
-        e2e_log({event="policy_issue", kind=kind, phase=p.phase, reason=msg})
+        e2e_log({
+          event="policy_issue",
+          kind=kind,
+          phase=p.phase,
+          blind=p.blind,
+          reason=msg,
+        })
       end
     end
   end
@@ -594,6 +612,9 @@ love.draw=function(...)
         end
       end
     else
+      if G and G.SETTINGS and G.SETTINGS.GAMESPEED~=4 then
+        G.SETTINGS.GAMESPEED=4
+      end
       if G and G.STATES and G.STATE==G.STATES.GAME_OVER then
         e2e_finish(0, "game_over")
       elseif G and G.GAME and G.GAME.won then
@@ -685,7 +706,17 @@ love.draw=function(...)
     end
     return
   end
-  if last_payload==nil or (pending_since and N and N.is_available()) or now>=next_update then
+  local locked=G and G.CONTROLLER and G.CONTROLLER.locked and true or false
+  if was_locked and not locked then
+    next_update=0
+    if last_policy_status=="unsupported" then
+      last_policy_status=nil
+      last_payload=nil
+      last_response=nil
+    end
+  end
+  was_locked=locked
+  if not locked and (last_payload==nil or (pending_since and N and N.is_available()) or now>=next_update) then
     local ok=pcall(status); if not ok then reset_state() end
     next_update=now+(pending_since and 0.04 or (visible and 0.125 or 0.25))
   end

@@ -24,17 +24,17 @@ fn make_rec(kind: &str) -> Recommendation {
 }
 
 #[test]
-fn why_all_five_states_are_non_empty_and_ascii() {
-    // 1a. Playing: Play (one-shot clear + progress)
+fn why_all_five_states_are_factual_and_ascii() {
+    // 1a. Playing: Play (one-shot clear + saved hands)
     let mut play_rec = make_rec("play");
     play_rec.positions = vec![0, 1, 2, 3, 4];
     play_rec.hand_name = Some("Flush".into());
     play_rec.expected_chips = Some(360.0);
     let play_payload = json!({"phase": "Playing", "chips": 0.0, "requirement": 300.0, "hands_left": 4});
-    let w_play = explain("Playing", &play_rec, &play_payload, "Flush", None, None);
+    let w_play = explain("Playing", &play_rec, &play_payload, "Flush", None, None, None);
     assert!(!w_play.why.is_empty() && w_play.why.is_ascii());
     assert!(!w_play.tldr.is_empty() && w_play.tldr.is_ascii());
-    assert!(w_play.why.contains("clears"));
+    assert!(w_play.why.contains("Clears now"), "got: {}", w_play.why);
 
     // 1b. Playing: Discard (keeps Pair of Queens)
     let mut disc_rec = make_rec("discard");
@@ -49,29 +49,39 @@ fn why_all_five_states_are_non_empty_and_ascii() {
             {"rank": "8", "suit": "Clubs"}
         ]
     });
-    let w_disc = explain("Playing", &disc_rec, &disc_payload, "Discard 3 cards", None, None);
+    let w_disc = explain("Playing", &disc_rec, &disc_payload, "Discard 3 cards", None, None, None);
     assert!(w_disc.why.is_ascii() && w_disc.why.contains("Pair of Queens"), "got: {}", w_disc.why);
 
     // 2. Shop (interest awareness)
     let shop_rec = make_rec("buy_shop");
     let shop_payload = json!({"phase": "Shop", "money": 14.0});
-    let w_shop = explain("Shop", &shop_rec, &shop_payload, "Buy Blueprint", Some(4), None);
+    let w_shop = explain("Shop", &shop_rec, &shop_payload, "Blueprint", Some("j_blueprint"), Some(4), None);
     assert!(w_shop.why.is_ascii() && w_shop.why.contains("interest"), "got: {}", w_shop.why);
 
     // 3. BlindSelect
     let bs_rec = make_rec("skip_blind");
     let bs_payload = json!({"phase": "BlindSelect", "small_tag": "tag_rare"});
-    let w_bs = explain("BlindSelect", &bs_rec, &bs_payload, "Skip for Rare", None, None);
+    let w_bs = explain("BlindSelect", &bs_rec, &bs_payload, "Rare Tag", Some("tag_rare"), None, None);
     assert!(!w_bs.why.is_empty() && w_bs.why.is_ascii());
 
     // 4. Pack
-    let pk_rec = make_rec("pick_pack");
-    let w_pk = explain("Pack", &pk_rec, &json!({"phase": "Pack"}), "Pick The Empress", None, None);
-    assert!(!w_pk.why.is_empty() && w_pk.why.is_ascii());
+    let mut pk_rec = make_rec("pick_pack");
+    pk_rec.targets = vec![0, 1];
+    let pk_payload = json!({
+        "phase": "Pack",
+        "hand": [
+            {"rank": "Ace", "suit": "Spades"},
+            {"rank": "King", "suit": "Diamonds"}
+        ]
+    });
+    let w_pk = explain("Pack", &pk_rec, &pk_payload, "The Empress", Some("c_empress"), None, None);
+    assert_eq!(w_pk.why, "Makes AS, KD Mult cards");
+    assert!(w_pk.why.is_ascii());
 
-    // 5. CashOut
+    // 5. CashOut (omits filler why; keeps tldr)
     let w_co = cash_out_why();
-    assert_eq!(w_co.why, "Collect round payout and enter shop");
+    assert_eq!(w_co.why, "");
+    assert_eq!(w_co.tldr, "Cash out");
     assert!(w_co.why.is_ascii() && w_co.tldr.is_ascii());
 }
 

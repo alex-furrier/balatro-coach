@@ -716,10 +716,16 @@ fn headless_multi_game_simulation_stress_test() {
                 let res = build_from_public_json(&payload);
 
                 if any_hand_facedown {
-                    // Face-down cards in hand are legitimately hidden info; must fail closed.
+                    // Face-down cards in hand (The Wheel / House / Fish / Mark) are modeled
+                    // natively via `card.face_down = true` with zero identity leak.
+                    let bundle = res.unwrap_or_else(|e| {
+                        panic!(
+                            "game {game_idx} step {step_idx}: face-down hand card should build leak-free obs: {e}"
+                        )
+                    });
                     assert!(
-                        res.is_err(),
-                        "game {game_idx} step {step_idx}: face-down hand card must fail closed"
+                        bundle.env.game.hand.iter().any(|c| c.face_down),
+                        "game {game_idx} step {step_idx}: expected face_down flag preserved"
                     );
                     expected_facedown_abstentions += 1;
                 } else {

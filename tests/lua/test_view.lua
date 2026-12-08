@@ -34,7 +34,8 @@ assert(pv.alternatives[1].preference=="65.0%" and pv.alternatives[1].score==nil)
 assert(pv.alternatives[2].label=="Pair" and pv.alternatives[2].score=="56")
 assert(V.model(p,best,false,{status="unsupported"}).mode=="hint")
 p.cards[1].visible=false
-assert(not V.model(p,best,false,pol))
+local pv_fd=V.model(p,best,false,pol)
+assert(pv_fd and pv_fd.mode=="policy" and pv_fd.alternatives[1].cards[1].rank=="?" and pv_fd.alternatives[1].cards[1].suit=="?")
 p.cards[1].visible=true
 local pol_a1={status="ok",scope="ante1-blind",choices={
   {action="Play",slots={1,2},policy_probability=1.0,preview={hand="Pair",luck_free_points=56}}
@@ -264,9 +265,10 @@ assert(sv_mid.mode=="policy" and sv_mid.alternatives[1].badge=="+$3" and #sv_mid
 assert(sv_mid.alternatives[1].subtitle=="Joker #1")
 assert(sv_mid.alternatives[3].badge=="+$1")
 
--- Hidden targeted card fails closed
+-- Hidden targeted hand card renders as '?' in policy mode
 p_mid.cards[2].visible=false
-assert(not V.model(p_mid,best,false,pol_use))
+local mv_fd=V.model(p_mid,best,false,pol_use)
+assert(mv_fd and mv_fd.alternatives[1].cards[2].rank=="?" and mv_fd.alternatives[1].cards[2].suit=="?")
 p_mid.cards[2].visible=true
 
 -- Strict <=50% vertical bound across all resolutions for mid-hand Use/Sell modes
@@ -404,7 +406,7 @@ local expected_help_strings={
   "Open / close this help card",
   "Pick % = how strongly coach recommends it (not win odds)",
   "Why = quick score, draw, or money note",
-  "Space / Esc pauses autoplay · F7-F9 · Mods -> BalatroCoach",
+  "Space / Esc pauses autoplay | F7-F9 | Mods -> BalatroCoach",
   "Click Close or press ? / H / C / Esc to dismiss",
 }
 
@@ -689,7 +691,7 @@ local c_think1=V.cue("Playing",{pending=true,now=0.2})
 assert(c_think0.status=="thinking" and c_think1.status=="thinking")
 local r_t0, b_t0, _, t_t0, col_t0 = render_cue(c_think0, {theme="balatro_arcade"})
 local _, b_t1 = render_cue(c_think1, {theme="balatro_arcade"})
-assert(t_t0["Coach · Thinking"] and not t_t0["v"] and t_t0["?"])
+assert(t_t0["Coach - Thinking"] and not t_t0["v"] and t_t0["?"])
 assert(has_vector_caret(b_t0), "thinking pill must render vector dropdown caret")
 assert(col_t0["#009dff"] and col_t0["#f3b958"], "thinking pill must draw 3-bar pulse in play + accent colors")
 assert(r_t0.panel_rect and r_t0.panel_rect.w>=175 and r_t0.panel_rect.w<=210)
@@ -704,7 +706,7 @@ assert(pulse_diff, "expected 3-bar vector pulse heights to animate with now")
 local c_abs=V.cue("Shop",{abstained=true})
 assert(c_abs.status=="abstained")
 local r_abs, b_abs, _, t_abs, col_abs = render_cue(c_abs, {theme="balatro_arcade"})
-assert(t_abs["!"] and t_abs["Coach · Abstained"] and not t_abs["v"] and t_abs["?"])
+assert(t_abs["!"] and t_abs["Coach - Abstained"] and not t_abs["v"] and t_abs["?"])
 assert(has_vector_caret(b_abs), "abstained pill must render vector dropdown caret")
 assert(col_abs["#fe5f55"], "abstained pill must use coral accent")
 assert(r_abs.panel_rect and r_abs.panel_rect.w>=175 and r_abs.panel_rect.w<=210)
@@ -722,7 +724,7 @@ assert(c_auto.status=="auto")
 local r_auto, b_auto, _, t_auto, col_auto = render_cue(c_auto, {theme="balatro_arcade",autoplay_active=true,autoplay_speed=2})
 assert(t_auto["A"] and t_auto["||"] and not t_auto["v"] and t_auto["?"])
 assert(has_vector_caret(b_auto), "auto pill must render vector dropdown caret")
-assert(t_auto["Auto 1.2s · Play: Flush"], "expected 'Auto 1.2s · Play: Flush' in Auto Active pill")
+assert(t_auto["Auto 1.2s - Play: Flush"], "expected 'Auto 1.2s - Play: Flush' in Auto Active pill")
 assert(col_auto["#f3b958"] and col_auto["#c97a16"], "auto pill must use amber vector square + pause button")
 assert(r_auto.panel_rect.w>=175 and r_auto.panel_rect.w<=210)
 local hm_auto=hit_map(r_auto.hitboxes)
@@ -796,3 +798,68 @@ for _,s in ipairs(seen_joker) do
 end
 assert(saw_plain_footer, "expected plain-English Pick % footer in expanded Playing panel")
 print("M11 Move Joker UI & plain-English Pick % copy: PASS")
+
+-- M12: Pack target card pills, omit-empty-why strip, and 100% ASCII UI output
+local p_pk_hand={
+  schema="public-state/v4",
+  phase="Pack",
+  money=12,
+  pack_choices_left=1,
+  hand={
+    {rank="Ace",suit="Spades",visible=true},
+    {rank="King",suit="Diamonds",visible=true},
+    {rank="9",suit="Clubs",visible=true},
+  },
+}
+local pol_pk_targets={status="ok",scope="pack",choices={
+  {action="Pick Pack",label="Pick The Empress",slot=1,target_slots={1,2},policy_probability=0.78,why="Makes AS, KD Mult cards"},
+  {action="Pick Pack",label="Pick The Chariot",slot=2,target_slots={3},policy_probability=0.18,why="Makes 9C Steel (x1.5)"},
+  {action="Skip Pack",label="Skip Pack",policy_probability=0.04,why=""},
+}}
+local pk_tgt=V.model(p_pk_hand,nil,true,pol_pk_targets)
+assert(pk_tgt and pk_tgt.mode=="pack_policy" and pk_tgt.alternatives[1].cards and #pk_tgt.alternatives[1].cards==2)
+assert(pk_tgt.alternatives[1].cards[1].rank=="A" and pk_tgt.alternatives[1].cards[1].suit=="S")
+assert(pk_tgt.alternatives[1].cards[2].rank=="K" and pk_tgt.alternatives[1].cards[2].suit=="D")
+local pk_texts={}
+V.paint({box=function() end, text=function(_,_,s) pk_texts[#pk_texts+1]=s end}, pk_tgt, 1280, 720, {theme="balatro_arcade",show_why=true,allow_exec=true})
+local saw_a, saw_k, saw_alt_9c = false, false, false
+for _,s in ipairs(pk_texts) do
+  if s=="A" then saw_a=true end
+  if s=="K" then saw_k=true end
+  if s:find("Pick The Chariot %(9C%)",1) then saw_alt_9c=true end
+end
+assert(saw_a and saw_k and saw_alt_9c, "expected target card pills and alt target label in pack_policy")
+
+-- Empty why omits why strip cleanly and reduces panel height
+local pol_shop_empty_why={status="ok",scope="shop",choices={
+  {action="Buy",label="Buy Blueprint",cost=0,policy_probability=0.92,why=""},
+}}
+local pol_shop_with_why={status="ok",scope="shop",choices={
+  {action="Buy",label="Buy Blueprint",cost=10,policy_probability=0.92,why="Keeps $2 interest"},
+}}
+local sv_no_why=V.model(p_shop,nil,false,pol_shop_empty_why)
+local sv_yes_why=V.model(p_shop,nil,false,pol_shop_with_why)
+assert(sv_no_why.alternatives[1].why==nil, "empty why must normalize to nil")
+local _,_,h_no_why=measure_bounds(sv_no_why, 1280, 720)
+local _,_,h_yes_why=measure_bounds(sv_yes_why, 1280, 720)
+assert(h_no_why<h_yes_why, string.format("expected empty why panel height (%g) < with-why (%g)", h_no_why, h_yes_why))
+
+-- Strict 100% ASCII check across all rendered panels & cues
+local ascii_models={
+  V.help({theme="balatro_arcade"}),
+  V.cue("Playing",{pending=true,now=0.1}),
+  V.cue("Shop",{abstained=true}),
+  V.cue("Playing",{panel=m_flush,autoplay_active=true,autoplay_speed=2}),
+  pk_tgt, sv_no_why, sv_yes_why, m_play_e, co_idle,
+}
+for _,m in ipairs(ascii_models) do
+  V.paint({
+    box=function() end,
+    text=function(_,_,s)
+      for i=1,#s do
+        assert(s:byte(i)<128, string.format("non-ASCII byte %d in painted text: %q", s:byte(i), s))
+      end
+    end,
+  }, m, 1280, 720, {theme="balatro_arcade",show_why=true,allow_exec=true,autoplay_active=true,autoplay_speed=2})
+end
+print("M12 pack target pills, omit-empty-why & 100% ASCII UI: PASS")

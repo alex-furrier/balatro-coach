@@ -702,6 +702,19 @@ fn parse_seal(s: Option<&str>) -> Result<Option<Seal>, String> {
     }
 }
 
+fn parse_public_hand_card(c: &PublicCard, zone: &str, allow_face_down: bool) -> Result<Card, String> {
+    if !c.visible {
+        if !allow_face_down {
+            return Err(format!("face-down or hidden card in {zone}"));
+        }
+        let mut card = Card::new(2, Suit::Spades);
+        card.face_down = true;
+        card.forced_selection = c.forced_selection;
+        return Ok(card);
+    }
+    parse_public_card(c, zone)
+}
+
 fn parse_public_card(c: &PublicCard, zone: &str) -> Result<Card, String> {
     if !c.visible {
         return Err(format!("face-down or hidden card in {zone}"));
@@ -962,15 +975,18 @@ pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCor
         None
     };
 
-    // Parse hand & discarded cards (fail closed on any face-down card in hand or unknown modifier).
+    // Parse hand & discarded cards.
+    // Face-down hand cards (The Wheel / House / Fish / Mark) are modeled natively with
+    // `card.face_down = true` (zero identity leaked) whenever `deck_cards` is provided.
     // Cards dealt face-down (wheel_flipped) and discarded unseen are excluded from the known
     // discard pile distribution (matching obs_r5.rs) rather than causing round-long abstention.
     if p.hand.is_empty() {
         return Err("hand cannot be empty".into());
     }
+    let allow_face_down_hand = p.deck_cards.is_some();
     let mut hand = Vec::with_capacity(p.hand.len());
     for c in &p.hand {
-        hand.push(parse_public_card(c, "hand")?);
+        hand.push(parse_public_hand_card(c, "hand", allow_face_down_hand)?);
     }
     let mut discarded = Vec::with_capacity(p.discarded.len());
     for c in &p.discarded {
@@ -1836,9 +1852,10 @@ pub fn pack_observation(p: PublicPack, config: EnvConfig) -> Result<EnvCore, Str
     }
 
     // Parse dealt hand (Arcana / Spectral packs deal hand cards from the deck).
+    let allow_fd_pack = p.shop_base.deck_cards.is_some();
     let mut hand = Vec::with_capacity(p.hand.len());
     for c in &p.hand {
-        hand.push(parse_public_card(c, "hand")?);
+        hand.push(parse_public_hand_card(c, "hand", allow_fd_pack)?);
     }
 
     // Reconcile deck: if deck_cards is None and hand is non-empty, remove hand from std deck.

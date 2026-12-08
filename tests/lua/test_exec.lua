@@ -299,9 +299,10 @@ do
   assert_fail(G, log, { action = "Play", slots = { 1 } }, "Playing", "unsupported game state")
   G.STATE = STATES.SELECTING_HAND
 
-  -- Face-down cards (facing == "back" and wheel_flipped)
-  assert_fail(G, log, { action = "Play", slots = { 4 } }, "Playing", "face-down")
-  assert_fail(G, log, { action = "Play", slots = { 5 } }, "Playing", "face-down")
+  -- Face-down hand cards (The Wheel / House / Fish / Mark) are legally playable/discardable,
+  -- while face-down consumables and pack cards still fail closed.
+  assert_ok(G, { action = "Play", slots = { 4 } }, "Playing")
+  assert_ok(G, { action = "Play", slots = { 5 } }, "Playing")
   assert_fail(G, log, { action = "Use Consumable", slot = 2 }, "Playing", "face-down")
 
   -- Out-of-range, invalid, empty, duplicate slots

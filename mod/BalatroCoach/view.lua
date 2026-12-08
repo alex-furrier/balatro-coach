@@ -175,12 +175,19 @@ local function fmt(n)
   local s=string.format("%.0f",n)
   return s:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
 end
-local function tokens_for(p,slots)
+local function tokens_for(p,slots,allow_hidden)
+  local hand=p and (p.cards or p.hand)
+  if type(hand)~="table" or type(slots)~="table" then return nil end
   local tokens={}
   for _,i in ipairs(slots) do
-    local c=p.cards[i]; if not c or not c.visible then return nil end
-    tokens[#tokens+1]={rank=names[c.rank] or c.rank,suit=letters[c.suit] or "?",
-      red=c.suit=="Hearts" or c.suit=="Diamonds"}
+    local c=hand[i]; if not c then return nil end
+    if not c.visible then
+      if not allow_hidden then return nil end
+      tokens[#tokens+1]={rank="?",suit="?",red=false}
+    else
+      tokens[#tokens+1]={rank=names[c.rank] or c.rank,suit=letters[c.suit] or "?",
+        red=c.suit=="Hearts" or c.suit=="Diamonds"}
+    end
   end
   return tokens
 end
@@ -312,7 +319,7 @@ function M.help(cfg)
     legend={
       "Pick % = how strongly coach recommends it (not win odds)",
       "Why = quick score, draw, or money note",
-      "Space / Esc pauses autoplay · F7-F9 · Mods -> BalatroCoach",
+      "Space / Esc pauses autoplay | F7-F9 | Mods -> BalatroCoach",
     },
     footer="Click Close or press ? / H / C / Esc to dismiss",
   }
@@ -373,9 +380,14 @@ function M.model(p,best,detail,policy)
       elseif idx>1 and top_prob>=0.95 and prob<0.005 then
         filtered_tail=true
       else
+        local target_cards=nil
+        if policy.scope=="pack" and type(choice.target_slots)=="table" and #choice.target_slots>0 then
+          target_cards=tokens_for(p,choice.target_slots,true)
+        end
         alternatives[#alternatives+1]={
           action=choice.action or "",
           label=choice.label,
+          cards=target_cards,
           badge=shop_badge_text(choice),
           badge_kind=shop_badge_kind(choice.action),
           badge_color=shop_badge_color(choice.action),
@@ -405,12 +417,12 @@ function M.model(p,best,detail,policy)
       if not is_card_act and not is_inv_act then return nil end
       local tokens
       if is_card_act then
-        tokens=tokens_for(p,choice.slots)
+        tokens=tokens_for(p,choice.slots,true)
         if not tokens then return nil end
       else
         if type(choice.label)~="string" or #choice.label==0 then return nil end
         if type(choice.target_slots)=="table" and #choice.target_slots>0 then
-          tokens=tokens_for(p,choice.target_slots)
+          tokens=tokens_for(p,choice.target_slots,true)
           if not tokens then return nil end
         else
           tokens={}
@@ -595,16 +607,16 @@ function M.paint(d,v,w,h,cfg,hover_id)
     local label
     if status=="auto" then
       local tail=raw_act and short_text(raw_act,12) or (v.status=="thinking" and "Thinking" or nil)
-      label=tail and ("Auto "..speed_lbl.." · "..tail) or ("Auto "..speed_lbl)
+      label=tail and ("Auto "..speed_lbl.." - "..tail) or ("Auto "..speed_lbl)
       label=short_text(label,26) or ("Auto "..speed_lbl)
     elseif status=="ready" then
       label=short_text(raw_act or "Hint Ready",22) or "Hint Ready"
     elseif status=="thinking" then
-      label="Coach · Thinking"
+      label="Coach - Thinking"
     elseif status=="offline" then
       label="Engine offline"
     elseif status=="abstained" then
-      label="Coach · Abstained"
+      label="Coach - Abstained"
     else
       label="Coach (C)"
     end
@@ -794,6 +806,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
     local is_pack = v.mode=="pack_policy"
     local a=v.alternatives[1]
     local show_why=nc.show_why and a and a.why and #a.why>0
+    local show_targets=is_pack and a and type(a.cards)=="table" and #a.cards>0
     local show_exec=nc.allow_exec and v.exec_choice~=nil
     local width
     if compact then
@@ -802,8 +815,9 @@ function M.paint(d,v,w,h,cfg,hover_id)
       width=v.detail and (is_pack and 312 or 288) or (is_pack and 294 or 276)
     end
     local hdr_h=compact and 19 or 21
+    local target_h=show_targets and (compact and 32 or 36) or 0
     local exec_h=show_exec and (compact and 22 or 24) or 0
-    local base_h=(compact and (show_why and 80 or 64) or (show_why and 90 or 74))+exec_h
+    local base_h=(compact and (show_why and 80 or 64) or (show_why and 90 or 74))+target_h+exec_h
     local row_h=compact and 15 or 17
     local height
     if v.detail then
@@ -841,6 +855,10 @@ function M.paint(d,v,w,h,cfg,hover_id)
     text(width-72,meta_y,a.preference,10,(a.prob and a.prob>=0.7) and th.clear or th.muted,"right",61)
 
     local next_y=meta_y+(compact and 15 or 17)
+    if show_targets then
+      paint_card_pills(box,text,a.cards,11,next_y,compact,th,alpha)
+      next_y=next_y+target_h
+    end
     if show_why then
       local wy=next_y
       box(10,wy-2,width-20,compact and 16 or 17,4,th.why_bg,alpha)
@@ -862,7 +880,13 @@ function M.paint(d,v,w,h,cfg,hover_id)
         for i=2,#v.alternatives do
           local q=v.alternatives[i]
           local ry=dy+15+(i-2)*row_h
-          text(11,ry,i..". "..q.label,9.5,th.white,nil,width-74)
+          local alt_lbl=q.label
+          if is_pack and type(q.cards)=="table" and #q.cards>0 then
+            local cl={}
+            for _,c in ipairs(q.cards) do cl[#cl+1]=c.rank..c.suit end
+            alt_lbl=alt_lbl.." ("..table.concat(cl,", ")..")"
+          end
+          text(11,ry,i..". "..alt_lbl,9.5,th.white,nil,width-74)
           text(width-62,ry,q.preference,9.5,th.muted,"right",51)
         end
       else
