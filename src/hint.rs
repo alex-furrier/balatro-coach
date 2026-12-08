@@ -115,6 +115,14 @@ fn format_choice(phase: &str, rec: &Recommendation, p: &Value) -> Value {
     if let Some(s) = lua_slot {
         m.insert("slot".into(), json!(s));
     }
+    if rec.kind == "move_joker" {
+        if let Some(from) = lua_slot {
+            m.insert("from_index".into(), json!(from));
+        }
+        if let Some(to) = rec.move_to {
+            m.insert("to_index".into(), json!(to + 1));
+        }
+    }
     if let Some(k) = item_key {
         m.insert("item_key".into(), json!(k));
     }
@@ -184,7 +192,14 @@ fn resolve_action(rec: &Recommendation, p: &Value) -> (&'static str, String, Opt
             ("Sell Consumable", format!("Sell {name}"), Some(slot + 1), key, None, sv)
         }
         "cash_out" => ("Cash Out", "Cash Out".into(), None, None, None, None),
-        "move_joker" => ("Move Joker", format!("Move Joker #{}", slot + 1), Some(slot + 1), None, None, None),
+        "move_joker" => {
+            let (name, key, _, _) = item_info(arr_get(p, "jokers", slot), "Joker");
+            let label = match rec.move_to {
+                Some(to) => format!("Move {name} -> #{}", to + 1),
+                None => format!("Move {name}"),
+            };
+            ("Move Joker", label, Some(slot + 1), key, None, None)
+        }
         _ => ("Wait", rec.kind.clone(), None, None, None, None),
     }
 }
@@ -238,5 +253,99 @@ fn active_tag(p: &Value) -> String {
 fn copy_snapshot_id(root: &mut Value, payload: &Value) {
     if let Some(id) = payload.get("snapshot_id") {
         if let Some(obj) = root.as_object_mut() { obj.insert("snapshot_id".into(), id.clone()); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_payload() -> Value {
+        json!({
+            "phase": "Playing",
+            "money": 15,
+            "reroll_cost": 5,
+            "blind_states": ["Select", "Upcoming", "Upcoming"],
+            "small_tag": "tag_double",
+            "jokers": [
+                { "key": "j_joker", "name": "Joker", "sell_value": 2 },
+                { "key": "j_blueprint", "name": "Blueprint", "sell_value": 5 }
+            ],
+            "consumables": [
+                { "key": "c_death", "name": "Death", "sell_value": 1 }
+            ],
+            "shop_cards": [
+                { "key": "j_hanging_chad", "name": "Hanging Chad", "cost": 4 },
+                { "key": "c_mercury", "name": "Mercury", "cost": 3 }
+            ],
+            "shop_vouchers": [
+                { "key": "v_grabber", "name": "Grabber", "cost": 10 }
+            ],
+            "shop_boosters": [
+                { "key": "p_arcana_normal_1", "name": "Arcana Pack", "cost": 4 }
+            ],
+            "pack_cards": [
+                { "key": "c_chariot", "name": "The Chariot" }
+            ]
+        })
+    }
+
+    fn rec(kind: &str) -> Recommendation {
+        Recommendation {
+            action_type: 0,
+            kind: kind.into(),
+            prob: 0.75,
+            positions: vec![],
+            slot: None,
+            move_to: None,
+            targets: vec![],
+            hand_name: None,
+            expected_chips: None,
+        }
+    }
+
+    #[test]
+    fn move_joker_emits_1based_from_and_to_indices() {
+        let p = sample_payload();
+        let mut r = rec("move_joker");
+        r.slot = Some(1);
+        r.move_to = Some(0);
+        let choice = format_choice("Playing", &r, &p);
+        assert_eq!(choice["action"], "Move Joker");
+        assert_eq!(choice["from_index"], 2);
+        assert_eq!(choice["to_index"], 1);
+        assert_eq!(choice["slot"], 2);
+        assert_eq!(choice["item_key"], "j_blueprint");
+        assert_eq!(choice["label"], "Move Blueprint -> #1");
+    }
+
+    #[test]
+    fn all_policy_action_kinds_map_to_expected_exec_actions() {
+        let p = sample_payload();
+        let cases: Vec<(&str, Recommendation, &str)> = vec![
+            ("Playing", { let mut r = rec("play"); r.positions = vec![0, 1]; r.hand_name = Some("Pair".into()); r.expected_chips = Some(60.0); r }, "Play"),
+            ("Playing", { let mut r = rec("discard"); r.positions = vec![2]; r }, "Discard"),
+            ("Playing", { let mut r = rec("use_consumable"); r.slot = Some(0); r.targets = vec![0, 1]; r }, "Use Consumable"),
+            ("Playing", { let mut r = rec("sell_joker"); r.slot = Some(0); r }, "Sell Joker"),
+            ("Playing", { let mut r = rec("sell_consumable"); r.slot = Some(0); r }, "Sell Consumable"),
+            ("Playing", { let mut r = rec("move_joker"); r.slot = Some(0); r.move_to = Some(1); r }, "Move Joker"),
+            ("Shop", { let mut r = rec("buy_shop"); r.slot = Some(0); r }, "Buy"),
+            ("Shop", { let mut r = rec("buy_shop"); r.slot = Some(SHOP_VOUCHER_ROW); r }, "Buy Voucher"),
+            ("Shop", { let mut r = rec("buy_and_use"); r.slot = Some(1); r }, "Buy & Use"),
+            ("Shop", { let mut r = rec("open_pack"); r.slot = Some(0); r }, "Open Pack"),
+            ("Shop", rec("reroll_shop"), "Reroll"),
+            ("Shop", rec("next_round"), "Next Round"),
+            ("BlindSelect", rec("select_blind"), "Select Blind"),
+            ("BlindSelect", rec("skip_blind"), "Skip Blind"),
+            ("BlindSelect", rec("reroll_boss"), "Reroll Boss"),
+            ("Pack", { let mut r = rec("pick_pack"); r.slot = Some(0); r }, "Pick Pack"),
+            ("Pack", rec("skip_pack"), "Skip Pack"),
+            ("RoundEval", rec("cash_out"), "Cash Out"),
+        ];
+        for (phase, r, expected_action) in cases {
+            let c = format_choice(phase, &r, &p);
+            assert_eq!(c["action"], expected_action, "kind {} in {}", r.kind, phase);
+        }
     }
 }

@@ -371,8 +371,12 @@ print("M6 3 themes (balatro_arcade, obsidian_gold, compact_ribbon), why TL;DR & 
 
 -- M7/M8: Mouse-first Controls & Legend Help popup across all 3 themes & resolutions, plus clickable cue/header pills
 local seen_cue={}
-local res_cue=V.paint({box=function() end, text=function(_,_,s) seen_cue[s]=true end}, V.cue("Playing"), 1280, 720)
-assert(seen_cue["Coach (C)"] and seen_cue["v"] and seen_cue["?"], "expected clickable Option B cue pill 'Coach (C)', 'v', and '?'")
+local cue_boxes={}
+local res_cue=V.paint({
+  box=function(x,y,a,b,r,col) cue_boxes[#cue_boxes+1]={x=x,y=y,w=a,h=b,r=r,col=col} end,
+  text=function(_,_,s) seen_cue[s]=true end,
+}, V.cue("Playing"), 1280, 720)
+assert(seen_cue["Coach (C)"] and not seen_cue["v"] and seen_cue["?"], "expected clickable Option B cue pill 'Coach (C)', vector caret (no ASCII 'v'), and '?'")
 assert(res_cue and res_cue.panel_rect and #res_cue.hitboxes==2, "expected cue hitboxes")
 
 local seen_hdr_c, seen_hdr_e = {}, {}
@@ -398,8 +402,8 @@ local expected_help_strings={
   "Cycle autoplay speed: 0.4s / 1.2s / 2.5s / 4.5s",
   "Expand / collapse details",
   "Open / close this help card",
-  "Pick % = neural policy preference (not win odds)",
-  "Why = grounded score, draw, or interest note",
+  "Pick % = how strongly coach recommends it (not win odds)",
+  "Why = quick score, draw, or money note",
   "Space / Esc pauses autoplay · F7-F9 · Mods -> BalatroCoach",
   "Click Close or press ? / H / C / Esc to dismiss",
 }
@@ -627,6 +631,7 @@ local function render_cue(cue_model, cfg_opt, hover)
     text=function(_,_,s)
       texts[#texts+1]=s
       assert(not s:find("%%",1), "collapsed pill must never show % confidence: "..s)
+      assert(s~="v", "collapsed pill must use vector dropdown caret, not ASCII 'v'")
       assert(not s:find("\226\151\143",1,true), "collapsed pill must not use Unicode circle glyph")
       assert(not s:find("\226\154\160",1,true), "collapsed pill must not use Unicode warning glyph")
       assert(not s:find("\226\150\190",1,true), "collapsed pill must not use Unicode triangle glyph")
@@ -637,21 +642,36 @@ local function render_cue(cue_model, cfg_opt, hover)
   return res, boxes, texts, tset, cols
 end
 
--- 1. Waiting / Idle: hollow vector ring + Coach (C) + v + ?
+-- Helper: verify stepped 7 -> 5 -> 3 -> 1 vector downward triangle caret in box() calls (at 1024x640, scale=1)
+local function has_vector_caret(boxes)
+  for i=1,#boxes-3 do
+    local b1,b2,b3,b4=boxes[i],boxes[i+1],boxes[i+2],boxes[i+3]
+    if math.abs(b1.w-7)<0.01 and math.abs(b2.w-5)<0.01 and math.abs(b3.w-3)<0.01 and math.abs(b4.w-1)<0.01
+        and math.abs((b2.x-b1.x)-1)<0.01 and math.abs((b3.x-b2.x)-1)<0.01 and math.abs((b4.x-b3.x)-1)<0.01
+        and b2.y>b1.y and b3.y>b2.y and b4.y>b3.y then
+      return true
+    end
+  end
+  return false
+end
+
+-- 1. Waiting / Idle: hollow vector ring + Coach (C) + vector caret + ?
 local c_wait=V.cue("Playing")
 assert(c_wait.status=="waiting")
 local r_wait, b_wait, _, t_wait, col_wait = render_cue(c_wait, {theme="balatro_arcade"})
-assert(t_wait["Coach (C)"] and t_wait["v"] and t_wait["?"])
+assert(t_wait["Coach (C)"] and not t_wait["v"] and t_wait["?"])
+assert(has_vector_caret(b_wait), "waiting pill must render 7->5->3->1 stepped vector dropdown caret")
 assert(col_wait["#7a9aa0"] and col_wait["#3c5a62"] and col_wait["#1d2f36"] and col_wait["#b7cfc5"], "waiting pill needs distinct border, raised bevel/face, and hollow ring")
 assert(r_wait.panel_rect.w>=175 and r_wait.panel_rect.w<=210, "waiting pill width out of compact range: "..r_wait.panel_rect.w)
 local hm_wait=hit_map(r_wait.hitboxes)
 assert(hm_wait.toggle and hm_wait.help and not hm_wait.auto)
 
--- 2. Hint Ready: filled green/teal vector circle + concise 1-line move (no %) + v + ?
+-- 2. Hint Ready: filled green/teal vector circle + concise 1-line move (no %) + vector caret + ?
 local c_ready=V.cue("Playing",{panel=m_flush})
 assert(c_ready.status=="ready" and c_ready.action=="Play: Flush")
-local r_ready, _, _, t_ready, col_ready = render_cue(c_ready, {theme="balatro_arcade"})
-assert(t_ready["Play: Flush"] and t_ready["v"] and t_ready["?"])
+local r_ready, b_ready, _, t_ready, col_ready = render_cue(c_ready, {theme="balatro_arcade"})
+assert(t_ready["Play: Flush"] and not t_ready["v"] and t_ready["?"])
+assert(has_vector_caret(b_ready), "ready pill must render 7->5->3->1 stepped vector dropdown caret")
 assert(col_ready["#2e9968"] and col_ready["#7ee081"], "ready pill must draw filled green/teal vector circle")
 assert(r_ready.panel_rect.w>=175 and r_ready.panel_rect.w<=210, "ready pill width out of compact range: "..r_ready.panel_rect.w)
 
@@ -663,13 +683,14 @@ local saw_trunc=false
 for _,s in ipairs(txt_long) do if s:find("%.%.%.$") then saw_trunc=true end end
 assert(saw_trunc, "expected clean ellipsis truncation for long collapsed pill action")
 
--- 3. Thinking / Loading: 3-bar vector pulse (animates across time) + Coach · Thinking + v + ? (never vanishes)
+-- 3. Thinking / Loading: 3-bar vector pulse (animates across time) + Coach · Thinking + vector caret + ? (never vanishes)
 local c_think0=V.cue("Playing",{pending=true,now=0.0})
 local c_think1=V.cue("Playing",{pending=true,now=0.2})
 assert(c_think0.status=="thinking" and c_think1.status=="thinking")
 local r_t0, b_t0, _, t_t0, col_t0 = render_cue(c_think0, {theme="balatro_arcade"})
 local _, b_t1 = render_cue(c_think1, {theme="balatro_arcade"})
-assert(t_t0["Coach · Thinking"] and t_t0["v"] and t_t0["?"])
+assert(t_t0["Coach · Thinking"] and not t_t0["v"] and t_t0["?"])
+assert(has_vector_caret(b_t0), "thinking pill must render vector dropdown caret")
 assert(col_t0["#009dff"] and col_t0["#f3b958"], "thinking pill must draw 3-bar pulse in play + accent colors")
 assert(r_t0.panel_rect and r_t0.panel_rect.w>=175 and r_t0.panel_rect.w<=210)
 -- Verify bar heights animate between frames
@@ -682,22 +703,25 @@ assert(pulse_diff, "expected 3-bar vector pulse heights to animate with now")
 -- 4. Abstained / Engine Offline: coral square with '!' + non-vanishing in Shop/BlindSelect/Pack
 local c_abs=V.cue("Shop",{abstained=true})
 assert(c_abs.status=="abstained")
-local r_abs, _, _, t_abs, col_abs = render_cue(c_abs, {theme="balatro_arcade"})
-assert(t_abs["!"] and t_abs["Coach · Abstained"] and t_abs["v"] and t_abs["?"])
+local r_abs, b_abs, _, t_abs, col_abs = render_cue(c_abs, {theme="balatro_arcade"})
+assert(t_abs["!"] and t_abs["Coach · Abstained"] and not t_abs["v"] and t_abs["?"])
+assert(has_vector_caret(b_abs), "abstained pill must render vector dropdown caret")
 assert(col_abs["#fe5f55"], "abstained pill must use coral accent")
 assert(r_abs.panel_rect and r_abs.panel_rect.w>=175 and r_abs.panel_rect.w<=210)
 
 local c_off=V.cue("Pack",{offline=true})
 assert(c_off.status=="offline")
-local r_off, _, _, t_off, col_off = render_cue(c_off, {theme="balatro_arcade"})
-assert(t_off["!"] and t_off["Engine offline"] and t_off["v"] and t_off["?"])
+local r_off, b_off, _, t_off, col_off = render_cue(c_off, {theme="balatro_arcade"})
+assert(t_off["!"] and t_off["Engine offline"] and not t_off["v"] and t_off["?"])
+assert(has_vector_caret(b_off), "offline pill must render vector dropdown caret")
 assert(col_off["#fe5f55"], "offline pill must use coral accent")
 
 -- 5. Auto Active: amber square with 'A' + Auto <speed> · <short move> + clickable inline pause ('||') + '?'
 local c_auto=V.cue("Playing",{panel=m_flush,autoplay_active=true,autoplay_speed=2})
 assert(c_auto.status=="auto")
-local r_auto, _, _, t_auto, col_auto = render_cue(c_auto, {theme="balatro_arcade",autoplay_active=true,autoplay_speed=2})
-assert(t_auto["A"] and t_auto["||"] and t_auto["v"] and t_auto["?"])
+local r_auto, b_auto, _, t_auto, col_auto = render_cue(c_auto, {theme="balatro_arcade",autoplay_active=true,autoplay_speed=2})
+assert(t_auto["A"] and t_auto["||"] and not t_auto["v"] and t_auto["?"])
+assert(has_vector_caret(b_auto), "auto pill must render vector dropdown caret")
 assert(t_auto["Auto 1.2s · Play: Flush"], "expected 'Auto 1.2s · Play: Flush' in Auto Active pill")
 assert(col_auto["#f3b958"] and col_auto["#c97a16"], "auto pill must use amber vector square + pause button")
 assert(r_auto.panel_rect.w>=175 and r_auto.panel_rect.w<=210)
@@ -753,3 +777,22 @@ for _,theme in ipairs(V.THEME_ORDER) do
   end
 end
 print("M10 Option B Glanceable Action Pill (5 states, vector shapes, no %, hitboxes, non-vanishing, bounds): PASS")
+
+-- M11: Move Joker rendering in Playing mode + plain-English Pick % copy (no ML jargon)
+local pol_move={status="ok",scope="playing",choices={
+  {action="Move Joker",label="Move Blueprint -> #1",slot=2,from_index=2,to_index=1,policy_probability=0.81,why="Reorder joker to improve trigger order"},
+  {action="Play",slots={1,2},policy_probability=0.19,preview={hand="Pair",luck_free_points=56}},
+}}
+local mv_joker=V.model(p,best,true,pol_move)
+assert(mv_joker and mv_joker.mode=="policy" and mv_joker.alternatives[1].badge=="MOVE")
+assert(mv_joker.alternatives[1].subtitle=="Slot #2 -> #1")
+assert(V.glance_action(mv_joker)=="Move Blueprint -> #1")
+local seen_joker={}
+V.paint({box=function() end, text=function(_,_,s) seen_joker[#seen_joker+1]=s end}, mv_joker, 1280, 720)
+local saw_plain_footer=false
+for _,s in ipairs(seen_joker) do
+  assert(not s:lower():find("policy preference",1,true), "ML jargon 'policy preference' must not appear in UI: "..s)
+  if s=="Pick % = coach's pick strength, not win odds" then saw_plain_footer=true end
+end
+assert(saw_plain_footer, "expected plain-English Pick % footer in expanded Playing panel")
+print("M11 Move Joker UI & plain-English Pick % copy: PASS")

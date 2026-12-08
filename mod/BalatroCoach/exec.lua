@@ -129,7 +129,8 @@ local function plan_exec(G, choice, expected_phase)
     return function() highlight_hand(G, cards); fn(nil) end
   end
   if act == "Use Consumable" or act == "Pick Pack" then
-    local ok = (act == "Use Consumable" and (phase == "Playing" or phase == "Shop")) or (act == "Pick Pack" and phase == "Pack")
+    local ok = (act == "Use Consumable" and (phase == "Playing" or phase == "Shop" or phase == "BlindSelect" or phase == "Pack"))
+      or (act == "Pick Pack" and phase == "Pack")
     if not ok then return nil, act .. " invalid in " .. phase end
     local fn, err = need_fn(F, "use_card")
     if not fn then return nil, err end
@@ -143,13 +144,55 @@ local function plan_exec(G, choice, expected_phase)
     return function() highlight_hand(G, targets); fn({ config = { ref_table = card } }) end
   end
   if act == "Sell Joker" or act == "Sell Consumable" then
-    if phase ~= "Playing" and phase ~= "Shop" then return nil, act .. " invalid in " .. phase end
+    if phase ~= "Playing" and phase ~= "Shop" and phase ~= "BlindSelect" and phase ~= "Pack" then
+      return nil, act .. " invalid in " .. phase
+    end
     local fn, err = need_fn(F, "sell_card")
     if not fn then return nil, err end
     local card, cerr = check_card(act == "Sell Joker" and G.jokers or G.consumeables, choice.slot, choice.item_key, act)
     if not card then return nil, cerr end
     if act == "Sell Joker" and card.ability and card.ability.eternal then return nil, "cannot sell eternal joker" end
     return function() fn({ config = { ref_table = card } }) end
+  end
+  if act == "Move Joker" then
+    if phase ~= "Playing" and phase ~= "Shop" and phase ~= "BlindSelect" and phase ~= "Pack" then
+      return nil, "Move Joker invalid in " .. phase
+    end
+    local jokers = G.jokers
+    if not jokers or type(jokers.cards) ~= "table" then return nil, "G.jokers unavailable" end
+    local cards = jokers.cards
+    local from_idx = choice.from_index or choice.slot
+    local to_idx = choice.to_index or choice.target_slot
+    if not is_pos_int(from_idx) then return nil, "invalid Move Joker from_index" end
+    if not is_pos_int(to_idx) then return nil, "invalid Move Joker to_index" end
+    if from_idx > #cards then return nil, "Move Joker from_index out of range: " .. tostring(from_idx) end
+    if to_idx > #cards then return nil, "Move Joker to_index out of range: " .. tostring(to_idx) end
+    if from_idx == to_idx then return nil, "Move Joker from_index equals to_index" end
+    local card = cards[from_idx]
+    if not card then return nil, "Move Joker card missing at " .. tostring(from_idx) end
+    if card.pinned then return nil, "cannot move pinned joker" end
+    local key = card.config and card.config.center and card.config.center.key
+    if type(choice.item_key) == "string" and #choice.item_key > 0 and key ~= nil and key ~= choice.item_key then
+      return nil, "item_key mismatch: expected " .. choice.item_key .. ", got " .. tostring(key)
+    end
+    return function()
+      local xs = {}
+      for i = 1, #cards do
+        if cards[i] and cards[i].T and type(cards[i].T.x) == "number" then
+          xs[i] = cards[i].T.x
+        end
+      end
+      local moved = table.remove(cards, from_idx)
+      table.insert(cards, to_idx, moved)
+      for i = 1, #cards do
+        if xs[i] ~= nil and cards[i] and cards[i].T then
+          cards[i].T.x = xs[i]
+          if cards[i].VT then cards[i].VT.x = xs[i] end
+        end
+      end
+      if type(jokers.set_ranks) == "function" then jokers:set_ranks() end
+      if type(jokers.align_cards) == "function" then jokers:align_cards() end
+    end
   end
   if act == "Buy" or act == "Buy & Use" or act == "Buy Voucher" or act == "Open Pack" then
     if phase ~= "Shop" then return nil, act .. " requires Shop" end
@@ -198,6 +241,54 @@ function E.execute(G, choice, expected_phase)
   if not run then return false, err end
   local ok, rerr = pcall(run)
   return ok, (not ok and ("exec failed: " .. tostring(rerr)) or nil)
+end
+
+E.SUPPORTED_ACTIONS = {
+  "Play",
+  "Discard",
+  "Use Consumable",
+  "Sell Joker",
+  "Sell Consumable",
+  "Move Joker",
+  "Buy",
+  "Buy & Use",
+  "Buy Voucher",
+  "Open Pack",
+  "Reroll",
+  "Next Round",
+  "Select Blind",
+  "Skip Blind",
+  "Reroll Boss",
+  "Pick Pack",
+  "Skip Pack",
+  "Cash Out",
+}
+
+function E.new_watchdog(max_same_attempts)
+  local limit = (type(max_same_attempts) == "number" and max_same_attempts >= 1) and math.floor(max_same_attempts) or 3
+  local wd = { last_sig = nil, same_count = 0, limit = limit }
+  function wd:reset()
+    self.last_sig = nil
+    self.same_count = 0
+  end
+  function wd:on_attempt(sig, ok, err)
+    if not ok then
+      self:reset()
+      return true, "Auto paused: " .. tostring(err or "action failed")
+    end
+    if sig ~= nil and sig == self.last_sig then
+      self.same_count = self.same_count + 1
+    else
+      self.last_sig = sig
+      self.same_count = 1
+    end
+    if self.same_count >= self.limit then
+      self:reset()
+      return true, "Auto paused: state did not advance after " .. tostring(self.limit) .. " attempts"
+    end
+    return false, nil
+  end
+  return wd
 end
 
 E.is_pack_state = is_pack_state

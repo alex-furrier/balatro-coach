@@ -215,6 +215,8 @@ function M.glance_action(panel)
     elseif act=="Sell Joker" or act=="Sell Consumable" then
       local name=lbl:gsub("^Sell%s+","")
       return #name>0 and ("Sell: "..name) or "Sell"
+    elseif act=="Move Joker" then
+      return #lbl>0 and lbl or "Move Joker"
     end
     return #lbl>0 and lbl or nil
   end
@@ -308,8 +310,8 @@ function M.help(cfg)
       {"H / ?","Open / close this help card"},
     },
     legend={
-      "Pick % = neural policy preference (not win odds)",
-      "Why = grounded score, draw, or interest note",
+      "Pick % = how strongly coach recommends it (not win odds)",
+      "Why = quick score, draw, or money note",
       "Space / Esc pauses autoplay · F7-F9 · Mods -> BalatroCoach",
     },
     footer="Click Close or press ? / H / C / Esc to dismiss",
@@ -351,6 +353,7 @@ local function shop_badge_text(choice)
   if choice.action=="Select Blind" then return "PLAY" end
   if choice.action=="Skip Blind" or choice.action=="Skip Pack" then return "SKIP" end
   if choice.action=="Pick Pack" then return "PICK" end
+  if choice.action=="Move Joker" then return "MOVE" end
   return choice.action or ""
 end
 
@@ -396,7 +399,7 @@ function M.model(p,best,detail,policy)
     for idx,choice in ipairs(policy.choices) do
       local act=choice.action
       local is_card_act=(act=="Play" or act=="Discard")
-      local is_inv_act=(act=="Use Consumable" or act=="Sell Joker" or act=="Sell Consumable")
+      local is_inv_act=(act=="Use Consumable" or act=="Sell Joker" or act=="Sell Consumable" or act=="Move Joker")
       if not is_card_act and not is_inv_act then return nil end
       local tokens
       if is_card_act then
@@ -434,6 +437,17 @@ function M.model(p,best,detail,policy)
           badge_kind="buy"
           badge_color="#2e8b57"
           subtitle=type(choice.slot)=="number" and ("Consumable #"..tostring(choice.slot)) or "Use held card"
+        elseif act=="Move Joker" then
+          badge="MOVE"
+          badge_kind="play"
+          badge_color="#2980b9"
+          if type(choice.from_index)=="number" and type(choice.to_index)=="number" then
+            subtitle="Slot #"..tostring(choice.from_index).." -> #"..tostring(choice.to_index)
+          elseif type(choice.slot)=="number" then
+            subtitle="Joker #"..tostring(choice.slot)
+          else
+            subtitle="Reorder Joker"
+          end
         else
           badge=type(choice.sell_value)=="number" and ("+$"..fmt(choice.sell_value)) or "SELL"
           badge_kind="sell"
@@ -670,7 +684,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
       box(ix+2,iy+2,6,6,3,face_col,text_a)
     end
 
-    -- Explicit ASCII 'v' expand chevron on right side of clickable pill
+    -- Crisp vector downward triangle / dropdown caret (7 -> 5 -> 3 -> 1 stepped pixel rows)
     local chev_w=11
     local chev_x=mx+main_w-chev_w-2
     local lbl_x=ix+14
@@ -678,7 +692,13 @@ function M.paint(d,v,w,h,cfg,hover_id)
     local fs=compact and 9 or 9.5
     local lbl_col=(status=="waiting") and th.cue_text or th.white
     text(lbl_x,py+math.max(1,math.floor((bh-fs)/2)),label,fs,lbl_col,"left",lbl_w,text_a)
-    text(chev_x,py+math.max(1,math.floor((bh-9)/2)),"v",9,hov_main and th.white or th.muted,"center",chev_w,text_a)
+    local cx=chev_x+math.floor((chev_w-7)/2)
+    local cy=py+math.floor((bh-4)/2)
+    local caret_col=hov_main and th.white or th.muted
+    box(cx,cy,7,1.2,0,caret_col,text_a)
+    box(cx+1,cy+1,5,1.2,0,caret_col,text_a)
+    box(cx+2,cy+2,3,1.2,0,caret_col,text_a)
+    box(cx+3,cy+3,1,1.2,0,caret_col,text_a)
     return {hitboxes=hitboxes,panel_rect=panel_rect}
   end
 
@@ -845,7 +865,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
         local msg=v.filtered_tail and "Dominant choice (others <0.5%)" or "Only legal choice"
         text(11,dy+6,msg,9.5,th.white)
       end
-      text(11,height-13,"Pick % = policy preference, not win odds",8.5,th.muted)
+      text(11,height-13,"Pick % = coach's pick strength, not win odds",8.5,th.muted)
     end
     return {hitboxes=hitboxes,panel_rect=panel_rect}
   end
@@ -920,7 +940,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
     header_pills(hdr_h)
 
     local a=v.alternatives[1]
-    local is_inv=(a.action=="Use Consumable" or a.action=="Sell Joker" or a.action=="Sell Consumable")
+    local is_inv=(a.action=="Use Consumable" or a.action=="Sell Joker" or a.action=="Sell Consumable" or a.action=="Move Joker")
     local headline=(a.action=="Play" and "Play: " or "")..a.label
     local head_size=compact and ((a.action=="Play" or is_inv) and 14 or 16) or ((a.action=="Play" or is_inv) and 15 or 18)
     local body_y=hdr_h+(compact and 5 or 7)
@@ -1001,7 +1021,7 @@ function M.paint(d,v,w,h,cfg,hover_id)
         local msg=v.filtered_tail and "Dominant choice (other options <0.5%)" or "Only legal choice for this hand"
         text(11,dy+7,msg,10.5,th.white)
       end
-      text(11,height-15,"Pick % = policy preference, not win odds",9.5,th.muted)
+      text(11,height-15,"Pick % = coach's pick strength, not win odds",9.5,th.muted)
     end
     return {hitboxes=hitboxes,panel_rect=panel_rect}
   end

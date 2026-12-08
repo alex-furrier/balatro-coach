@@ -137,6 +137,7 @@ local next_update=0
 local autoplay=false
 local auto_ready_at=nil
 local auto_last_sig=nil
+local auto_watchdog=(ok_e and E and type(E.new_watchdog)=="function") and E.new_watchdog(3) or nil
 local PENDING_GRACE=0.45
 
 local function make_draw_cfg()
@@ -158,6 +159,7 @@ local function reset_state()
 end
 
 local function pause_autoplay(reason)
+  if auto_watchdog then auto_watchdog:reset() end
   if autoplay then
     autoplay=false
     auto_ready_at=nil
@@ -185,28 +187,28 @@ end
 
 local function do_exec(current_phase)
   if not (ok_e and E and type(E.execute)=="function" and cfg.allow_exec~=false) then
-    return false
+    return false, "exec disabled"
   end
   local choice
   if current_phase=="RoundEval" then
     choice={action="Cash Out"}
   else
-    if not (panel and panel.exec_choice and last_payload) then return false end
+    if not (panel and panel.exec_choice and last_payload) then return false, "no executable move" end
     local cur=P.snapshot(G)
-    if not cur or J.encode(cur)~=last_payload then return false end
+    if not cur or J.encode(cur)~=last_payload then return false, "stale state" end
     choice=panel.exec_choice
   end
   local call_ok, ok, err=pcall(E.execute, G, choice, current_phase)
   if not call_ok then
     sendInfoMessage("Coach Do Move skipped: "..tostring(ok), "COACH")
-    return false
+    return false, tostring(ok)
   end
   if ok then
     reset_state()
-    return true
+    return true, nil
   else
     sendInfoMessage("Coach Do Move skipped: "..tostring(err), "COACH")
-    return false
+    return false, tostring(err)
   end
 end
 
@@ -313,6 +315,7 @@ local function action_autoplay()
     visible=true
     user_toggled_run=true
     autoplay=true
+    if auto_watchdog then auto_watchdog:reset() end
     local now=(love and love.timer and love.timer.getTime) and love.timer.getTime() or 0
     auto_last_sig=nil
     auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
@@ -325,6 +328,7 @@ local function action_speed()
   save_cfg()
   auto_ready_at=nil
   auto_last_sig=nil
+  if auto_watchdog then auto_watchdog:reset() end
   sendInfoMessage("Coach Autoplay speed: "..(V.AUTOPLAY_NAMES[cfg.autoplay_speed] or "1.2s"),"COACH")
 end
 
@@ -451,7 +455,9 @@ love.draw=function(...)
   -- Never show stale advice after leaving supported screens (Playing, Shop, BlindSelect, Pack, RoundEval).
   local phase=supported_phase()
   if not phase then
-    last_ui=nil; last_phase=nil; auto_ready_at=nil; auto_last_sig=nil; reset_state(); return
+    last_ui=nil; last_phase=nil; auto_ready_at=nil; auto_last_sig=nil
+    if auto_watchdog then auto_watchdog:reset() end
+    reset_state(); return
   end
   last_phase=phase
   local hover_id=nil
@@ -482,8 +488,16 @@ love.draw=function(...)
         auto_last_sig=sig
         auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
       elseif now>=auto_ready_at then
-        do_exec("RoundEval")
+        local exec_ok, exec_err=do_exec("RoundEval")
         auto_ready_at=nil; auto_last_sig=nil
+        if exec_err~="stale state" then
+          if auto_watchdog then
+            local should_pause, pause_reason=auto_watchdog:on_attempt(sig, exec_ok, exec_err)
+            if should_pause then pause_autoplay(pause_reason) end
+          elseif not exec_ok then
+            pause_autoplay("Auto paused: "..tostring(exec_err or "action failed"))
+          end
+        end
       end
     else
       auto_ready_at=nil; auto_last_sig=nil
@@ -519,8 +533,16 @@ love.draw=function(...)
         auto_last_sig=sig
         auto_ready_at=now+(V.AUTOPLAY_SPEEDS[cfg.autoplay_speed] or 1.2)
       elseif now>=auto_ready_at then
-        do_exec(phase)
+        local exec_ok, exec_err=do_exec(phase)
         auto_ready_at=nil; auto_last_sig=nil
+        if exec_err~="stale state" then
+          if auto_watchdog then
+            local should_pause, pause_reason=auto_watchdog:on_attempt(sig, exec_ok, exec_err)
+            if should_pause then pause_autoplay(pause_reason) end
+          elseif not exec_ok then
+            pause_autoplay("Auto paused: "..tostring(exec_err or "action failed"))
+          end
+        end
       end
     end
   end

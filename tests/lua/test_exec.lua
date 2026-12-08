@@ -19,6 +19,9 @@ local function card(id, key, opts)
   return {
     id = id,
     facing = opts.facing or "front",
+    pinned = opts.pinned or false,
+    T = opts.x and { x = opts.x } or nil,
+    VT = opts.x and { x = opts.x } or nil,
     config = key and { center = { key = key } } or {},
     ability = opts.ability or {},
   }
@@ -89,9 +92,16 @@ local function make_G(state)
     hand = hand,
     jokers = {
       cards = {
-        card("j1", "j_joker"),
-        card("j2", "j_blueprint", { ability = { eternal = true } }),
+        card("j1", "j_joker", { x = 10 }),
+        card("j2", "j_blueprint", { x = 20, ability = { eternal = true } }),
+        card("j3", "j_brainstorm", { x = 30 }),
       },
+      set_ranks = function(self)
+        log[#log + 1] = { fn = "jokers_set_ranks", count = #self.cards }
+      end,
+      align_cards = function(self)
+        log[#log + 1] = { fn = "jokers_align_cards", count = #self.cards }
+      end,
     },
     consumeables = {
       cards = {
@@ -363,6 +373,118 @@ do
   assert_fail(G, log, { action = "Cash Out" }, "Shop", "phase mismatch")
   G, log = make_G(STATES.SELECTING_HAND)
   assert_fail(G, log, { action = "Cash Out" }, "Playing", "requires RoundEval")
+end
+
+-- 7. Move Joker reordering, T.x sync, align_cards/set_ranks, cross-phase inventory actions, & fail-closed guards
+do
+  -- Move Joker forward (1 -> 3)
+  local G, log = make_G(STATES.SELECTING_HAND)
+  assert_ok(G, { action = "Move Joker", from_index = 1, to_index = 3, item_key = "j_joker" }, "Playing")
+  assert(G.jokers.cards[1].id == "j2" and G.jokers.cards[2].id == "j3" and G.jokers.cards[3].id == "j1",
+    "Move Joker 1->3 must reorder G.jokers.cards")
+  assert(G.jokers.cards[1].T.x == 10 and G.jokers.cards[2].T.x == 20 and G.jokers.cards[3].T.x == 30,
+    "Move Joker must reassign T.x in slot order so CardArea sort preserves new order")
+  assert(G.jokers.cards[3].VT.x == 30, "Move Joker must update VT.x when present")
+  assert(log[1].fn == "jokers_set_ranks" and log[2].fn == "jokers_align_cards")
+
+  -- Move Joker backward (3 -> 1) via slot fallback
+  G, log = make_G(STATES.SHOP)
+  assert_ok(G, { action = "Move Joker", slot = 3, to_index = 1, item_key = "j_brainstorm" }, "Shop")
+  assert(G.jokers.cards[1].id == "j3" and G.jokers.cards[2].id == "j1" and G.jokers.cards[3].id == "j2")
+
+  -- Cross-phase Move Joker, Sell Joker, Sell Consumable, Use Consumable in BlindSelect & Pack
+  for _, st_phase in ipairs({ { STATES.BLIND_SELECT, "BlindSelect" }, { STATES.TAROT_PACK, "Pack" } }) do
+    G, log = make_G(st_phase[1])
+    assert_ok(G, { action = "Move Joker", from_index = 2, to_index = 1 }, st_phase[2])
+    assert_ok(G, { action = "Sell Joker", slot = 2 }, st_phase[2])
+    assert_ok(G, { action = "Sell Consumable", slot = 1 }, st_phase[2])
+    assert_ok(G, { action = "Use Consumable", slot = 1 }, st_phase[2])
+  end
+
+  -- Move Joker fail-closed guards
+  G, log = make_G(STATES.SELECTING_HAND)
+  assert_fail(G, log, { action = "Move Joker", from_index = 1 }, "Playing", "invalid Move Joker to_index")
+  assert_fail(G, log, { action = "Move Joker", from_index = 0, to_index = 2 }, "Playing", "invalid Move Joker from_index")
+  assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 9 }, "Playing", "to_index out of range")
+  assert_fail(G, log, { action = "Move Joker", from_index = 9, to_index = 1 }, "Playing", "from_index out of range")
+  assert_fail(G, log, { action = "Move Joker", from_index = 2, to_index = 2 }, "Playing", "equals to_index")
+  assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2, item_key = "j_wrong" }, "Playing", "item_key mismatch")
+  G.jokers.cards[1].pinned = true
+  assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2 }, "Playing", "pinned")
+  G.jokers.cards[1].pinned = false
+  G.jokers = nil
+  assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2 }, "Playing", "G.jokers unavailable")
+
+  G, log = make_G(STATES.ROUND_EVAL)
+  assert_fail(G, log, { action = "Move Joker", from_index = 1, to_index = 2 }, "RoundEval", "Move Joker invalid in RoundEval")
+end
+
+-- 8. Exhaustive contract test: 100% of Rust policy-emittable action kinds execute cleanly
+do
+  local cases = {
+    { action = "Play", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Play", slots = { 1, 2 } } },
+    { action = "Discard", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Discard", slots = { 1 } } },
+    { action = "Use Consumable", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Use Consumable", slot = 1 } },
+    { action = "Sell Joker", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Sell Joker", slot = 1 } },
+    { action = "Sell Consumable", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Sell Consumable", slot = 1 } },
+    { action = "Move Joker", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Move Joker", from_index = 1, to_index = 3 } },
+    { action = "Buy", state = STATES.SHOP, phase = "Shop", choice = { action = "Buy", slot = 1 } },
+    { action = "Buy & Use", state = STATES.SHOP, phase = "Shop", choice = { action = "Buy & Use", slot = 2 } },
+    { action = "Buy Voucher", state = STATES.SHOP, phase = "Shop", choice = { action = "Buy Voucher", slot = 1 } },
+    { action = "Open Pack", state = STATES.SHOP, phase = "Shop", choice = { action = "Open Pack", slot = 1 } },
+    { action = "Reroll", state = STATES.SHOP, phase = "Shop", choice = { action = "Reroll" } },
+    { action = "Next Round", state = STATES.SHOP, phase = "Shop", choice = { action = "Next Round" } },
+    { action = "Select Blind", state = STATES.BLIND_SELECT, phase = "BlindSelect", choice = { action = "Select Blind" } },
+    { action = "Skip Blind", state = STATES.BLIND_SELECT, phase = "BlindSelect", choice = { action = "Skip Blind" } },
+    { action = "Reroll Boss", state = STATES.BLIND_SELECT, phase = "BlindSelect", choice = { action = "Reroll Boss" } },
+    { action = "Pick Pack", state = STATES.TAROT_PACK, phase = "Pack", choice = { action = "Pick Pack", slot = 1 } },
+    { action = "Skip Pack", state = STATES.TAROT_PACK, phase = "Pack", choice = { action = "Skip Pack" } },
+    { action = "Cash Out", state = STATES.ROUND_EVAL, phase = "RoundEval", choice = { action = "Cash Out" }, round_eval = true },
+  }
+  local covered = {}
+  for _, tc in ipairs(cases) do
+    local G = make_G(tc.state)
+    if tc.round_eval then
+      G.STATE_COMPLETE = true
+      G.round_eval = { get_UIE_by_ID = function(_, id) return id == "cash_out_button" and { id = "cash_out_button" } or nil end }
+    end
+    assert_ok(G, tc.choice, tc.phase)
+    covered[tc.action] = true
+  end
+  assert(type(E.SUPPORTED_ACTIONS) == "table" and #E.SUPPORTED_ACTIONS == #cases,
+    "SUPPORTED_ACTIONS must match exhaustive contract list")
+  for _, act in ipairs(E.SUPPORTED_ACTIONS) do
+    assert(covered[act], "missing exhaustive exec test for action: " .. tostring(act))
+  end
+end
+
+-- 9. Autoplay stuck-state watchdog unit tests
+do
+  local wd = E.new_watchdog(3)
+  -- Immediate pause on exec failure
+  local pause, reason = wd:on_attempt("sigA", false, "unsupported action: Bogus")
+  assert(pause == true and reason == "Auto paused: unsupported action: Bogus")
+
+  -- State advancing never pauses
+  for i = 1, 5 do
+    local p, r = wd:on_attempt("sig_" .. tostring(i), true, nil)
+    assert(p == false and r == nil, "advancing states must not trip watchdog")
+  end
+
+  -- Same state stuck for 3 consecutive attempts pauses on 3rd attempt
+  local p1, r1 = wd:on_attempt("stuck_sig", true, nil)
+  assert(p1 == false and r1 == nil)
+  local p2, r2 = wd:on_attempt("stuck_sig", true, nil)
+  assert(p2 == false and r2 == nil)
+  local p3, r3 = wd:on_attempt("stuck_sig", true, nil)
+  assert(p3 == true and r3 and r3:find("Auto paused:", 1, true) and r3:find("3 attempts", 1, true),
+    "expected watchdog pause on 3rd consecutive stuck attempt, got: " .. tostring(r3))
+
+  -- After tripping, watchdog resets cleanly
+  local p4 = wd:on_attempt("stuck_sig", true, nil)
+  assert(p4 == false, "watchdog must reset after tripping")
+  wd:reset()
+  assert(wd.last_sig == nil and wd.same_count == 0)
 end
 
 print("test_exec.lua: ALL PASSED")
