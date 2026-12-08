@@ -3,6 +3,8 @@ local S=assert(SMODS.load_file("score.lua"))()
 local J=assert(SMODS.load_file("json.lua"))()
 local V=assert(SMODS.load_file("view.lua"))()
 local ok_e, E=pcall(function() return assert(SMODS.load_file("exec.lua"))() end)
+local ok_n, N=pcall(function() return assert(SMODS.load_file("native.lua"))() end)
+if not ok_n then N=nil end
 
 local default_cfg_ok, default_cfg=pcall(function() return assert(SMODS.load_file("config.lua"))() end)
 local defaults=(default_cfg_ok and type(default_cfg)=="table") and default_cfg or {
@@ -16,6 +18,7 @@ local defaults=(default_cfg_ok and type(default_cfg)=="table") and default_cfg o
 }
 
 local mod=SMODS.current_mod
+if N and mod and mod.path then pcall(N.init, mod.path) end
 local cfg=(mod and type(mod.config)=="table") and mod.config or {}
 if not V.THEMES[cfg.theme] then cfg.theme=defaults.theme end
 if cfg.show_why==nil then cfg.show_why=defaults.show_why end
@@ -148,7 +151,7 @@ local detail=false
 local user_toggled_run=false
 local show_help=false
 local help_auto_opened=false
-local last_payload, last_response, panel, pending_since
+local last_payload, last_response, last_native_raw, panel, pending_since
 local last_ui, last_phase
 local autoplay=false
 local auto_ready_at=nil
@@ -229,7 +232,15 @@ local function status()
   local p=P.snapshot(G)
   if not p then reset_state(); return end
   local json=J.encode(p)
-  local raw=love.filesystem.read("BalatroCoach/policy_hint.json")
+  local use_native=N and N.is_available()
+  local raw
+  if use_native then
+    local polled=N.poll()
+    if polled then last_native_raw=polled end
+    raw=last_native_raw
+  else
+    raw=love.filesystem.read("BalatroCoach/policy_hint.json")
+  end
   local now=love.timer.getTime()
   if json==last_payload and raw==last_response then
     if not (pending_since and (now-pending_since)>=PENDING_GRACE) then return end
@@ -240,8 +251,12 @@ local function status()
     if ok and type(r)=="table" and r.request==json then policy=r end
   end
   if json~=last_payload then
-    love.filesystem.createDirectory("BalatroCoach")
-    love.filesystem.write("BalatroCoach/public_hand.json",json)
+    if use_native then
+      N.submit(json)
+    else
+      love.filesystem.createDirectory("BalatroCoach")
+      love.filesystem.write("BalatroCoach/public_hand.json",json)
+    end
     pending_since=policy and nil or now
   elseif policy then
     pending_since=nil
@@ -490,7 +505,7 @@ love.draw=function(...)
     end
     return
   end
-  if last_payload==nil or now>=next_update then
+  if last_payload==nil or (pending_since and N and N.is_available()) or now>=next_update then
     local ok=pcall(status); if not ok then reset_state() end
     next_update=now+(pending_since and 0.04 or 0.125)
   end
@@ -511,5 +526,10 @@ love.draw=function(...)
       end
     end
   end
+end
+local orig_quit=love.quit
+love.quit=function(...)
+  if N and N.shutdown then pcall(N.shutdown) end
+  if orig_quit then return orig_quit(...) end
 end
 sendInfoMessage("Balatro Coach loaded; Click UI or C toggle, E Do Move, A Auto, S Speed, Tab details, T theme, H help (F7-F10; "..tostring(cfg.theme)..")","COACH")
