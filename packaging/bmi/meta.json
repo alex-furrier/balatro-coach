@@ -1,0 +1,15 @@
+{
+  "title": "Balatro Coach",
+  "author": "alex-furrier",
+  "description": "Standalone local AI strategy coach for Balatro powered by SP320M ONNX and Steamodded.",
+  "repo": "https://github.com/alex-furrier/balatro-coach",
+  "downloadURL": "https://github.com/alex-furrier/balatro-coach/releases/latest",
+  "folderName": "BalatroCoach",
+  "version": "0.1.0",
+  "requires-steamodded": true,
+  "requires-talisman": false,
+  "categories": [
+    "Quality of Life",
+    "Miscellaneous"
+  ]
+}
