@@ -610,4 +610,22 @@ do
   assert(G.hand.cards[2].T.x == 20 and G.hand.cards[11].T.x == 110, "Reach must preserve slot T.x")
 end
 
+-- Phase 2: Play with non-ascending slots rearranges played cards in G.hand.cards left-to-right before playing
+do
+  local G = make_G(STATES.SELECTING_HAND)
+  local c1 = { config = { center = { key = "c_base" } }, T = { x = 10 }, VT = { x = 10 }, tag = "five" }
+  local c2 = { config = { center = { key = "c_base" } }, T = { x = 20 }, VT = { x = 20 }, tag = "mid" }
+  local c3 = { config = { center = { key = "c_base" } }, T = { x = 30 }, VT = { x = 30 }, tag = "king" }
+  local ranked, aligned = 0, 0
+  G.hand.cards = { c1, c2, c3 }
+  G.hand.set_ranks = function() ranked = ranked + 1 end
+  G.hand.align_cards = function() aligned = aligned + 1 end
+  local ok, err = E.execute(G, { action = "Play", slots = { 3, 1 } }, "Playing")
+  assert(ok, "reordered Play exec failed: " .. tostring(err))
+  assert(G.hand.cards[1].tag == "king" and G.hand.cards[2].tag == "mid" and G.hand.cards[3].tag == "five",
+    "Play must rearrange played cards into optimal left-to-right order")
+  assert(G.hand.cards[1].T.x == 10 and G.hand.cards[3].T.x == 30, "Play rearrange must preserve slot T.x")
+  assert(ranked == 1 and aligned == 1, "Play rearrange must call set_ranks and align_cards")
+end
+
 print("test_exec.lua: ALL PASSED")

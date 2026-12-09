@@ -81,6 +81,41 @@ local function swap_hand_slots(G, i, j)
   if type(h.align_cards) == "function" then h:align_cards() end
 end
 
+local function arrange_play_slots(G, slots)
+  if type(slots) ~= "table" or #slots <= 1 then return end
+  local sorted = true
+  for i = 1, #slots - 1 do
+    if slots[i] > slots[i + 1] then sorted = false; break end
+  end
+  if sorted then return end
+  local h = G and G.hand
+  local hcards = h and h.cards
+  if type(hcards) ~= "table" then return end
+  local target_slots = {}
+  local ordered_cards = {}
+  local xs = {}
+  for i = 1, #slots do
+    target_slots[i] = slots[i]
+    ordered_cards[i] = hcards[slots[i]]
+  end
+  table.sort(target_slots)
+  for i = 1, #target_slots do
+    local c = hcards[target_slots[i]]
+    if c and c.T and type(c.T.x) == "number" then xs[i] = c.T.x end
+  end
+  for i = 1, #target_slots do
+    local s = target_slots[i]
+    local c = ordered_cards[i]
+    hcards[s] = c
+    if xs[i] ~= nil and c and c.T then
+      c.T.x = xs[i]
+      if c.VT then c.VT.x = xs[i] end
+    end
+  end
+  if type(h.set_ranks) == "function" then h:set_ranks() end
+  if type(h.align_cards) == "function" then h:align_cards() end
+end
+
 local function blind_on_deck(G)
   local g = G.GAME
   if not g then return nil end
@@ -167,6 +202,14 @@ local function plan_exec(G, choice, expected_phase)
     if not fn then return nil, err end
     local cards, cerr = check_hand_slots(G, choice.slots)
     if not cards then return nil, cerr end
+    if act == "Play" then
+      local play_slots = choice.slots
+      return function()
+        arrange_play_slots(G, play_slots)
+        highlight_hand(G, cards)
+        fn(nil)
+      end
+    end
     return function() highlight_hand(G, cards); fn(nil) end
   end
   if act == "Use Consumable" or act == "Pick Pack" then

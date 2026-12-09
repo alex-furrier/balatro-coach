@@ -9,9 +9,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use balatro_coach::advisor::{advise, Recommendation};
+use balatro_coach::advisor::{advise, JokerMoveTracker, Recommendation};
 use balatro_coach::onnx_policy::OnnxPolicy;
-use balatro_coach_obs::json_input::build_from_public_json;
+use balatro_coach_obs::json_input::build_from_public_json_with_joker_moves;
 use balatro_coach_obs::tensors::{
     ACTION_BUY_AND_USE, ACTION_BUY_SHOP, ACTION_CASH_OUT, ACTION_DISCARD, ACTION_MOVE_JOKER,
     ACTION_NEXT_ROUND, ACTION_OPEN_PACK, ACTION_PICK_PACK, ACTION_PLAY, ACTION_REROLL_BOSS,
@@ -712,6 +712,7 @@ fn run_suite(
 
         let mut capped = true;
         let mut consec_move_joker = 0usize;
+        let mut tracker = JokerMoveTracker::default();
         for _step in 0..MAX_STEPS_PER_GAME {
             if game.won || game.state == State::GameOver {
                 capped = false;
@@ -719,13 +720,15 @@ fn run_suite(
             }
             if game.state == State::RoundEval {
                 game.cash_out();
+                tracker.reset();
                 consec_move_joker = 0;
                 continue;
             }
 
             let payload = game_to_public_v4_json(&game);
             let t0 = Instant::now();
-            let bundle = match build_from_public_json(&payload) {
+            let joker_moves = tracker.observe(&payload);
+            let bundle = match build_from_public_json_with_joker_moves(&payload, joker_moves) {
                 Ok(b) => b,
                 Err(e) => {
                     stats.abstentions += 1;

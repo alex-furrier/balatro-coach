@@ -1,5 +1,7 @@
 //! 4-phase masked action decoder and advisor over SP320M ONNX policy outputs.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use balatro_coach_obs::eval;
@@ -12,8 +14,11 @@ use balatro_coach_obs::tensors::{
     ACTION_REROLL_BOSS, ACTION_REROLL_SHOP, ACTION_SELECT_BLIND, ACTION_SELL_CONSUMABLE,
     ACTION_SELL_JOKER, ACTION_SKIP_BLIND, ACTION_SKIP_PACK, ACTION_USE_CONSUMABLE,
 };
-use balatro_engine::card::{Card, Enhancement};
+use balatro_engine::card::{Card, Enhancement, Seal};
 use balatro_engine::consumables::highlight_limits;
+use balatro_engine::game::Game;
+use balatro_engine::preview::{PlayPreview, Subset};
+use serde_json::Value;
 
 use crate::onnx_policy::{OnnxPolicy, MAX_TGT_STEPS, MOVE_WIDTH, PTR_WIDTH, TGT_HAND_CLASSES};
 
@@ -38,6 +43,257 @@ pub struct AdviceResult {
     pub recommendations: Vec<Recommendation>,
 }
 
+/// Tracks consecutive `Move Joker` actions across stateless `public-state/v4`
+/// snapshots so `EnvCore.joker_moves` (`move_budget = 3`) natively masks joker
+/// move loops in the policy.
+#[derive(Debug, Default, Clone)]
+pub struct JokerMoveTracker {
+    last_non_joker_sig: Option<u64>,
+    last_joker_order_sig: Option<u64>,
+    joker_moves: u32,
+}
+
+impl JokerMoveTracker {
+    pub fn reset(&mut self) {
+        self.last_non_joker_sig = None;
+        self.last_joker_order_sig = None;
+        self.joker_moves = 0;
+    }
+
+    pub fn current(&self) -> u32 {
+        self.joker_moves
+    }
+
+    /// Observe a `public-state/v4` payload and return the updated consecutive
+    /// `joker_moves` count to pass into `build_from_public_json_with_joker_moves`.
+    pub fn observe(&mut self, payload: &Value) -> u32 {
+        let non_joker_sig = hash_non_joker_state(payload);
+        let joker_order_sig = hash_joker_order(payload);
+        match (self.last_non_joker_sig, self.last_joker_order_sig) {
+            (Some(prev_nj), Some(prev_jo)) if prev_nj == non_joker_sig => {
+                if prev_jo != joker_order_sig {
+                    self.joker_moves = self.joker_moves.saturating_add(1);
+                }
+            }
+            _ => {
+                self.joker_moves = 0;
+            }
+        }
+        self.last_non_joker_sig = Some(non_joker_sig);
+        self.last_joker_order_sig = Some(joker_order_sig);
+        self.joker_moves
+    }
+}
+
+fn hash_non_joker_state(payload: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    const KEYS: &[&str] = &[
+        "phase",
+        "ante",
+        "round",
+        "blind",
+        "blind_states",
+        "chips",
+        "requirement",
+        "hands_left",
+        "discards_left",
+        "hands_played",
+        "discards_used",
+        "money",
+        "reroll_cost",
+        "free_rerolls",
+        "cards",
+        "hand",
+        "consumables",
+        "shop_cards",
+        "shop_vouchers",
+        "shop_boosters",
+        "pack_key",
+        "pack_choices_left",
+        "pack_cards",
+        "vouchers",
+        "tags",
+    ];
+    for &k in KEYS {
+        k.hash(&mut h);
+        if let Some(v) = payload.get(k) {
+            v.to_string().hash(&mut h);
+        }
+    }
+    // Include the order-independent multiset of jokers so buying/selling a joker resets the counter.
+    if let Some(jokers) = payload.get("jokers").and_then(Value::as_array) {
+        jokers.len().hash(&mut h);
+        let mut items: Vec<String> = jokers.iter().map(Value::to_string).collect();
+        items.sort();
+        items.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_joker_order(payload: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    if let Some(jokers) = payload.get("jokers").and_then(Value::as_array) {
+        jokers.len().hash(&mut h);
+        for j in jokers {
+            j.to_string().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+const JOKER_ORDER_LIMIT: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum JokerOrderAdvice {
+    /// Solver did not apply (fewer than 2 jokers or solver returned None).
+    Unchecked,
+    /// Current joker order is already optimal (no EV-positive move).
+    Optimal,
+    /// Moving joker `from` -> `to` strictly improves EV toward optimal order.
+    Improve { from: usize, to: usize, gain_ratio: f64 },
+}
+
+fn solve_joker_order(
+    game: &Game,
+    phase: CoachPhase,
+    joker_move_mask: &[bool],
+) -> JokerOrderAdvice {
+    if game.jokers.len() < 2 {
+        return JokerOrderAdvice::Unchecked;
+    }
+    let choice = if phase == CoachPhase::Playing && game.joker_order_hand_dependent() {
+        game.best_joker_order_for_hand_with(JOKER_ORDER_LIMIT)
+            .or_else(|| game.best_joker_order_macro_with(JOKER_ORDER_LIMIT))
+    } else {
+        game.best_joker_order_macro_with(JOKER_ORDER_LIMIT)
+            .or_else(|| {
+                if phase == CoachPhase::Playing {
+                    game.best_joker_order_for_hand_with(JOKER_ORDER_LIMIT)
+                } else {
+                    None
+                }
+            })
+    };
+    let Some(choice) = choice else {
+        return JokerOrderAdvice::Unchecked;
+    };
+    if !choice.changed || choice.value <= choice.baseline + 1e-6 {
+        return JokerOrderAdvice::Optimal;
+    }
+    // Find the first slot `to` whose desired joker `from = choice.order[to]` is not yet in place.
+    // Because 0..to are already fixed, `from > to`, so `move_joker(from, to)` monotonically
+    // fixes slot `to` without disturbing `0..to`.
+    for (to, &from) in choice.order.iter().enumerate() {
+        if from != to
+            && from < joker_move_mask.len()
+            && to < joker_move_mask.len()
+            && joker_move_mask[from]
+            && joker_move_mask[to]
+        {
+            let denom = choice.baseline.abs().max(1.0);
+            let gain_ratio = (choice.value - choice.baseline) / denom;
+            return JokerOrderAdvice::Improve { from, to, gain_ratio };
+        }
+    }
+    JokerOrderAdvice::Optimal
+}
+
+/// Deterministic `shortcut_clear` lethal override with "dump filler" tie-breaking
+/// (matching `balatro_engine::tactics`).
+fn find_deterministic_lethal_play(
+    game: &Game,
+    play_previews: &[(Vec<usize>, PlayPreview, f32)],
+) -> Option<(Vec<usize>, PlayPreview)> {
+    // No hidden leak: only shortcut when every card in hand is face-up.
+    if game.hand.iter().any(|c| c.face_down) {
+        return None;
+    }
+
+    let mut best: Option<((i64, i32, i32, i32, i64, f32), Vec<usize>, PlayPreview)> = None;
+
+    for (pos, pv, policy_prob) in play_previews {
+        if !pv.valid
+            || pv.debuffed_hand
+            || !pv.clears_blind
+            || pv.luck_dependent
+            || pv.pre_scoring_random
+            || pv.played_face_down
+            || pv.held_hidden_matters
+        {
+            continue;
+        }
+
+        // Net immediate dollars from this play minus Tooth/Ox penalties.
+        let mut net_dollars = pv.dollars - pv.tooth_cost;
+        if pv.ox_zeroes_dollars {
+            net_dollars -= game.dollars.max(0.0);
+        }
+
+        // Preserve end-of-round held-in-hand value (Gold Card = +$3, Blue Seal = Planet card).
+        let mut played_bits: u32 = 0;
+        for &slot in pos {
+            if slot < 32 {
+                played_bits |= 1u32 << slot;
+            }
+        }
+        for (idx, c) in game.hand.iter().enumerate() {
+            if idx < 32 && (played_bits & (1u32 << idx)) == 0 && !c.debuff {
+                if c.enhancement == Enhancement::Gold {
+                    net_dollars += 3.0;
+                }
+                if c.seal == Some(Seal::Blue) {
+                    net_dollars += 3.0;
+                }
+            }
+        }
+
+        // Avoid shattering scoring Glass cards when a non-Glass lethal exists.
+        let mut glass_scoring = 0i32;
+        let mut safe_filler_count = 0i32;
+        let mut filler_rank_sum = 0i32;
+        for &slot in pos {
+            let Some(c) = game.hand.get(slot) else { continue };
+            let is_scoring = slot < 32 && (pv.scoring_mask & (1u32 << slot)) != 0;
+            if is_scoring {
+                if c.enhancement == Enhancement::Glass && !c.debuff {
+                    glass_scoring += 1;
+                }
+            } else {
+                // Safe non-scoring filler card to dump for free deck cycling.
+                let valuable_held =
+                    c.enhancement == Enhancement::Gold || c.seal == Some(Seal::Blue);
+                if !valuable_held {
+                    safe_filler_count += 1;
+                    filler_rank_sum += c.id;
+                }
+            }
+        }
+
+        let key = (
+            (net_dollars * 100.0).round() as i64,
+            -glass_scoring,
+            safe_filler_count,
+            -filler_rank_sum,
+            pv.score.round() as i64,
+            *policy_prob,
+        );
+        if best.as_ref().is_none_or(|(bk, _, _)| key > *bk) {
+            best = Some((key, pos.clone(), *pv));
+        }
+    }
+
+    best.map(|(_, pos, pv)| {
+        // Seat optimal played-card order via `best_card_order`.
+        if let Some(bco) = game.best_card_order(&pos) {
+            if bco.changed {
+                return (bco.order.played, bco.preview);
+            }
+            return (pos, bco.preview);
+        }
+        (pos, pv)
+    })
+}
+
 pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) -> Result<AdviceResult, String> {
     let t0 = Instant::now();
     let out = policy.infer(&bundle.tensors)?;
@@ -57,7 +313,50 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
     let full_cons_sell_mask = bundle.masks.full_consumable_sell_mask();
     let full_cons_use_mask = bundle.masks.full_consumable_use_mask();
     let full_shop_mask = bundle.masks.full_shop_mask();
+
+    // Phase 2: Precompute batched optimal-order PlayPreviews once for Playing phase.
+    let mut play_sub_indices: Vec<usize> = Vec::new();
+    let mut play_positions_list: Vec<Vec<usize>> = Vec::new();
+    let mut play_eng_subsets: Vec<Subset> = Vec::new();
+    let mut play_pv_buf: Vec<PlayPreview> = Vec::new();
+    if bundle.phase == CoachPhase::Playing && type_mask[ACTION_PLAY] {
+        for (sub_idx, &ok) in bundle.masks.play_mask.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let sub = &table[sub_idx];
+            let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
+                .iter()
+                .map(|&s| perm.map(s as usize))
+                .collect();
+            positions.sort_unstable();
+            if let Some(esub) = Subset::from_positions(&positions) {
+                play_sub_indices.push(sub_idx);
+                play_positions_list.push(positions);
+                play_eng_subsets.push(esub);
+            }
+        }
+        if !play_eng_subsets.is_empty() {
+            bundle
+                .env
+                .game
+                .preview_subset_list_best_order(&play_eng_subsets, &mut play_pv_buf);
+        }
+    }
+
+    // Phase 2: Deterministic joker order check (prune zero/negative-EV moves, surface EV-positive).
+    let joker_order_advice = if type_mask[ACTION_MOVE_JOKER] {
+        solve_joker_order(&bundle.env.game, bundle.phase, &full_joker_move_mask)
+    } else {
+        JokerOrderAdvice::Unchecked
+    };
+    let has_other_legal_action = type_mask
+        .iter()
+        .enumerate()
+        .any(|(at, &ok)| ok && at != ACTION_MOVE_JOKER);
+
     let mut recs = Vec::new();
+    let mut lethal_candidates: Vec<(Vec<usize>, PlayPreview, f32)> = Vec::new();
 
     for (at, &legal) in type_mask.iter().enumerate() {
         let tp = type_probs[at];
@@ -65,33 +364,101 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
             continue;
         }
         match at {
-            ACTION_PLAY | ACTION_DISCARD => {
-                let is_play = at == ACTION_PLAY;
-                let mask = if is_play { &bundle.masks.play_mask } else { &bundle.masks.discard_mask };
-                let logits = if is_play { &out.play_logits } else { &out.discard_logits };
+            ACTION_PLAY => {
+                let probs = masked_softmax(&out.play_logits, &bundle.masks.play_mask);
+                if !play_pv_buf.is_empty() && play_pv_buf.len() == play_sub_indices.len() {
+                    for ((&sub_idx, positions), &pv) in play_sub_indices
+                        .iter()
+                        .zip(play_positions_list.iter())
+                        .zip(play_pv_buf.iter())
+                    {
+                        let sp = probs[sub_idx];
+                        let p_total = tp * sp;
+                        lethal_candidates.push((positions.clone(), pv, p_total));
+                        if sp <= 0.0 {
+                            continue;
+                        }
+                        let (hand_name, expected_chips) = if pv.valid {
+                            (Some(pv.hand.name().to_string()), Some(pv.score))
+                        } else {
+                            (None, None)
+                        };
+                        recs.push(Recommendation {
+                            action_type: at,
+                            kind: action_kind(at).into(),
+                            prob: p_total,
+                            positions: positions.clone(),
+                            slot: None,
+                            move_to: None,
+                            targets: Vec::new(),
+                            hand_name,
+                            expected_chips,
+                        });
+                    }
+                } else {
+                    for (sub_idx, sp) in probs.into_iter().enumerate() {
+                        if !bundle.masks.play_mask[sub_idx] || sp <= 0.0 {
+                            continue;
+                        }
+                        let sub = &table[sub_idx];
+                        let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
+                            .iter()
+                            .map(|&s| perm.map(s as usize))
+                            .collect();
+                        positions.sort_unstable();
+                        let (hand_name, expected_chips) = eval::score_play(&bundle.env, &positions)
+                            .ok()
+                            .map_or((None, None), |pv| (Some(pv.hand_name.to_string()), Some(pv.score)));
+                        recs.push(Recommendation {
+                            action_type: at,
+                            kind: action_kind(at).into(),
+                            prob: tp * sp,
+                            positions,
+                            slot: None,
+                            move_to: None,
+                            targets: Vec::new(),
+                            hand_name,
+                            expected_chips,
+                        });
+                    }
+                }
+            }
+            ACTION_DISCARD => {
+                let mask = &bundle.masks.discard_mask;
+                let logits = &out.discard_logits;
                 for (sub_idx, sp) in masked_softmax(logits, mask).into_iter().enumerate() {
                     if !mask[sub_idx] || sp <= 0.0 {
                         continue;
                     }
                     let sub = &table[sub_idx];
-                    let mut positions: Vec<usize> = sub.idx[..sub.len as usize].iter().map(|&s| perm.map(s as usize)).collect();
+                    let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
+                        .iter()
+                        .map(|&s| perm.map(s as usize))
+                        .collect();
                     positions.sort_unstable();
-                    let (hand_name, expected_chips) = if is_play {
-                        eval::score_play(&bundle.env, &positions)
-                            .ok()
-                            .map_or((None, None), |pv| (Some(pv.hand_name.to_string()), Some(pv.score)))
-                    } else {
-                        (None, None)
-                    };
                     recs.push(Recommendation {
-                        action_type: at, kind: action_kind(at).into(), prob: tp * sp,
-                        positions, slot: None, move_to: None, targets: Vec::new(), hand_name, expected_chips,
+                        action_type: at,
+                        kind: action_kind(at).into(),
+                        prob: tp * sp,
+                        positions,
+                        slot: None,
+                        move_to: None,
+                        targets: Vec::new(),
+                        hand_name: None,
+                        expected_chips: None,
                     });
                 }
             }
             ACTION_SELL_JOKER | ACTION_SELL_CONSUMABLE | ACTION_USE_CONSUMABLE
             | ACTION_BUY_SHOP | ACTION_BUY_AND_USE | ACTION_OPEN_PACK | ACTION_PICK_PACK
             | ACTION_MOVE_JOKER => {
+                if at == ACTION_MOVE_JOKER && has_other_legal_action {
+                    // Phase 2: Prune zero/negative-EV policy Move Joker proposals.
+                    // EV-positive moves are surfaced explicitly below via `solve_joker_order`.
+                    if !matches!(joker_order_advice, JokerOrderAdvice::Unchecked) {
+                        continue;
+                    }
+                }
                 let (head, mask): (usize, &[bool]) = match at {
                     ACTION_SELL_JOKER => (0, &full_joker_mask),
                     ACTION_SELL_CONSUMABLE => (1, &full_cons_sell_mask),
@@ -184,8 +551,67 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
         }
     }
 
+    // Phase 2: Surface genuinely EV-positive deterministic joker order move.
+    if let JokerOrderAdvice::Improve { from, to, gain_ratio } = joker_order_advice {
+        if gain_ratio >= 0.01 {
+            recs.push(Recommendation {
+                action_type: ACTION_MOVE_JOKER,
+                kind: action_kind(ACTION_MOVE_JOKER).into(),
+                prob: 0.995,
+                positions: Vec::new(),
+                slot: Some(from),
+                move_to: Some(to),
+                targets: Vec::new(),
+                hand_name: None,
+                expected_chips: None,
+            });
+        }
+    }
+
+    // Phase 2: Deterministic `shortcut_clear` lethal override + "dump filler" tie-breaking.
+    if let Some((lethal_pos, lethal_pv)) =
+        find_deterministic_lethal_play(&bundle.env.game, &lethal_candidates)
+    {
+        let mut lethal_set = lethal_pos.clone();
+        lethal_set.sort_unstable();
+        recs.retain(|r| {
+            if r.action_type != ACTION_PLAY {
+                return true;
+            }
+            let mut s = r.positions.clone();
+            s.sort_unstable();
+            s != lethal_set
+        });
+        recs.push(Recommendation {
+            action_type: ACTION_PLAY,
+            kind: action_kind(ACTION_PLAY).into(),
+            prob: 1.0,
+            positions: lethal_pos,
+            slot: None,
+            move_to: None,
+            targets: Vec::new(),
+            hand_name: Some(lethal_pv.hand.name().to_string()),
+            expected_chips: Some(lethal_pv.score),
+        });
+    }
+
     recs.sort_by(|a, b| b.prob.total_cmp(&a.prob));
     recs.truncate(top_k);
+
+    // Phase 2: Apply exact `best_card_order` to returned `Play` recommendations so
+    // `positions` and `expected_chips` reflect optimal left-to-right card order.
+    for rec in &mut recs {
+        if rec.action_type == ACTION_PLAY && rec.positions.len() > 1 {
+            if let Some(bco) = bundle.env.game.best_card_order(&rec.positions) {
+                if bco.changed {
+                    rec.positions = bco.order.played;
+                }
+                rec.hand_name = Some(bco.preview.hand.name().to_string());
+                rec.expected_chips = Some(bco.preview.score);
+            }
+        }
+    }
+
     Ok(AdviceResult { phase: phase_name(bundle.phase).into(), value: out.value, latency_ms, recommendations: recs })
 }
 
@@ -411,5 +837,194 @@ mod phase1_tests {
             &bundle.masks.full_card_forced_mask(),
         );
         assert!(reach.is_some(), "best_reach_pair must find a legal swap for >10-card hand");
+    }
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+    use balatro_coach_obs::json_input::build_from_public_json_with_joker_moves;
+    use serde_json::json;
+
+    fn playing_payload(jokers: Value, cards: Value, requirement: f64) -> Value {
+        json!({
+            "schema": "public-state/v4",
+            "phase": "Playing",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind": "bl_small",
+            "blind_states": ["Current", "Upcoming", "Upcoming"],
+            "chips": 0.0,
+            "requirement": requirement,
+            "hands_left": 4,
+            "discards_left": 3,
+            "hands_played": 0,
+            "discards_used": 0,
+            "money": 10.0,
+            "hand_limit": 8,
+            "jokers": jokers,
+            "cards": cards,
+            "discarded": [],
+            "deck_cards": [],
+            "deck_count": 0,
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        })
+    }
+
+    #[test]
+    fn joker_move_tracker_increments_and_masks_at_budget() {
+        let cards = json!([
+            {"visible": true, "rank": "Ace", "suit": "Spades"},
+            {"visible": true, "rank": "King", "suit": "Hearts"},
+            {"visible": true, "rank": "Queen", "suit": "Clubs"},
+            {"visible": true, "rank": "Jack", "suit": "Diamonds"},
+            {"visible": true, "rank": "10", "suit": "Spades"}
+        ]);
+        let j_ab = json!([{"key": "j_joker"}, {"key": "j_cavendish"}]);
+        let j_ba = json!([{"key": "j_cavendish"}, {"key": "j_joker"}]);
+        let p_ab = playing_payload(j_ab, cards.clone(), 300.0);
+        let p_ba = playing_payload(j_ba, cards.clone(), 300.0);
+
+        let mut tracker = JokerMoveTracker::default();
+        assert_eq!(tracker.observe(&p_ab), 0);
+        // Same snapshot re-queried does not increment
+        assert_eq!(tracker.observe(&p_ab), 0);
+        // Reorder increments 1 -> 2 -> 3
+        assert_eq!(tracker.observe(&p_ba), 1);
+        assert_eq!(tracker.observe(&p_ab), 2);
+        assert_eq!(tracker.observe(&p_ba), 3);
+
+        // At joker_moves = 3 (move_budget = 3), ACTION_MOVE_JOKER is natively masked!
+        let b3 = build_from_public_json_with_joker_moves(&p_ba, 3).expect("build bundle");
+        assert!(
+            !b3.masks.effective_type_mask()[ACTION_MOVE_JOKER],
+            "joker_moves=3 must mask ACTION_MOVE_JOKER natively"
+        );
+
+        // Changing money resets tracker to 0
+        let mut p_money = p_ba.clone();
+        p_money["money"] = json!(15.0);
+        assert_eq!(tracker.observe(&p_money), 0);
+    }
+
+    #[test]
+    fn joker_order_solver_fixes_xmult_before_plus_mult_and_prunes_optimal() {
+        let cards = json!([
+            {"visible": true, "rank": "Ace", "suit": "Spades"},
+            {"visible": true, "rank": "Ace", "suit": "Hearts"},
+            {"visible": true, "rank": "7", "suit": "Clubs"},
+            {"visible": true, "rank": "5", "suit": "Diamonds"},
+            {"visible": true, "rank": "2", "suit": "Spades"}
+        ]);
+        // Suboptimal: x3 (Cavendish) BEFORE +4 (Joker)
+        let bad = playing_payload(
+            json!([{"key": "j_cavendish"}, {"key": "j_joker"}]),
+            cards.clone(),
+            300.0,
+        );
+        let b_bad = build_from_public_json_with_joker_moves(&bad, 0).expect("build bad");
+        let mask = b_bad.masks.full_joker_move_mask();
+        let adv = solve_joker_order(&b_bad.env.game, b_bad.phase, &mask);
+        assert!(
+            matches!(adv, JokerOrderAdvice::Improve { from: 1, to: 0, gain_ratio } if gain_ratio > 0.05),
+            "expected Improve(1 -> 0) for [Cavendish, Joker], got {adv:?}"
+        );
+
+        // Optimal: +4 (Joker) BEFORE x3 (Cavendish)
+        let good = playing_payload(
+            json!([{"key": "j_joker"}, {"key": "j_cavendish"}]),
+            cards,
+            300.0,
+        );
+        let b_good = build_from_public_json_with_joker_moves(&good, 0).expect("build good");
+        let mask_g = b_good.masks.full_joker_move_mask();
+        let adv_g = solve_joker_order(&b_good.env.game, b_good.phase, &mask_g);
+        assert_eq!(adv_g, JokerOrderAdvice::Optimal, "optimal [Joker, Cavendish] must prune Move Joker");
+    }
+
+    #[test]
+    fn card_order_solver_places_face_card_first_for_hanging_chad_photograph() {
+        // Hanging Chad (retriggers FIRST played card twice) + Photograph (x2 on first face card).
+        // Two Pair of 5s and Kings: putting King first scores dramatically higher than 5 first!
+        let cards = json!([
+            {"visible": true, "rank": "5", "suit": "Spades"},
+            {"visible": true, "rank": "5", "suit": "Hearts"},
+            {"visible": true, "rank": "King", "suit": "Clubs"},
+            {"visible": true, "rank": "King", "suit": "Diamonds"},
+            {"visible": true, "rank": "2", "suit": "Spades"}
+        ]);
+        let payload = playing_payload(
+            json!([{"key": "j_hanging_chad"}, {"key": "j_photograph"}]),
+            cards,
+            10_000.0,
+        );
+        let bundle = build_from_public_json_with_joker_moves(&payload, 0).expect("build");
+        let bco = bundle
+            .env
+            .game
+            .best_card_order(&[0, 1, 2, 3])
+            .expect("best_card_order");
+        assert!(bco.changed, "Hanging Chad + Photograph must reorder King ahead of 5");
+        assert!(
+            bco.order.played[0] == 2 || bco.order.played[0] == 3,
+            "first played card must be a King (slot 2 or 3), got {:?}",
+            bco.order.played
+        );
+        assert!(bco.preview.score > bco.baseline.score);
+    }
+
+    #[test]
+    fn lethal_override_clears_and_dumps_safe_filler_while_preserving_gold_card() {
+        // Pair of Aces easily clears 50-chip blind; slots 2, 3 are safe low filler (2, 3),
+        // slot 4 is a Gold Card that should be HELD in hand for +$3!
+        let cards = json!([
+            {"visible": true, "rank": "Ace", "suit": "Spades"},
+            {"visible": true, "rank": "Ace", "suit": "Hearts"},
+            {"visible": true, "rank": "2", "suit": "Clubs"},
+            {"visible": true, "rank": "3", "suit": "Diamonds"},
+            {"visible": true, "rank": "4", "suit": "Spades", "enhancement": "m_gold"}
+        ]);
+        let payload = playing_payload(json!([]), cards, 50.0);
+        let bundle = build_from_public_json_with_joker_moves(&payload, 0).expect("build");
+        let table = subsets::table();
+        let perm = bundle.env.hand_perm();
+        let mut subs = Vec::new();
+        let mut pos_list = Vec::new();
+        for (idx, &ok) in bundle.masks.play_mask.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            let sub = &table[idx];
+            let mut pos: Vec<usize> = sub.idx[..sub.len as usize]
+                .iter()
+                .map(|&s| perm.map(s as usize))
+                .collect();
+            pos.sort_unstable();
+            if let Some(es) = Subset::from_positions(&pos) {
+                subs.push(es);
+                pos_list.push(pos);
+            }
+        }
+        let mut pvs = Vec::new();
+        bundle.env.game.preview_subset_list_best_order(&subs, &mut pvs);
+        let cands: Vec<(Vec<usize>, PlayPreview, f32)> = pos_list
+            .into_iter()
+            .zip(pvs.into_iter())
+            .map(|(p, pv)| (p, pv, 0.01))
+            .collect();
+
+        let (lethal_pos, lethal_pv) =
+            find_deterministic_lethal_play(&bundle.env.game, &cands).expect("must find lethal");
+        assert!(lethal_pv.clears_blind);
+        assert!(
+            !lethal_pos.contains(&4),
+            "must hold Gold Card (slot 4) in hand for +$3, got {lethal_pos:?}"
+        );
+        assert!(
+            lethal_pos.contains(&2) && lethal_pos.contains(&3),
+            "must dump safe non-scoring filler cards (slots 2, 3), got {lethal_pos:?}"
+        );
     }
 }

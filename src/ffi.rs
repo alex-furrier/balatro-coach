@@ -5,12 +5,17 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
-use balatro_coach_obs::json_input::build_from_public_json;
+use balatro_coach_obs::json_input::build_from_public_json_with_joker_moves;
 use serde_json::Value;
 
-use crate::advisor::advise;
+use crate::advisor::{advise, JokerMoveTracker};
 use crate::hint::{format_advice, format_cash_out, format_unsupported, is_round_eval};
 use crate::onnx_policy::OnnxPolicy;
+
+struct CoachHandle {
+    policy: OnnxPolicy,
+    tracker: JokerMoveTracker,
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -40,7 +45,11 @@ pub unsafe extern "C" fn balatro_coach_init(weights_path: *const c_char) -> *mut
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<*mut c_void, String> {
         let path = cstr_to_str(weights_path, "weights_path")?;
         let policy = OnnxPolicy::load(Path::new(path))?;
-        Ok(Box::into_raw(Box::new(policy)) as *mut c_void)
+        let handle = CoachHandle {
+            policy,
+            tracker: JokerMoveTracker::default(),
+        };
+        Ok(Box::into_raw(Box::new(handle)) as *mut c_void)
     }));
     match res {
         Ok(Ok(ptr)) => ptr,
@@ -69,14 +78,19 @@ pub unsafe extern "C" fn balatro_coach_advise(
         let payload: Value =
             serde_json::from_str(raw).map_err(|e| format!("invalid request json: {e}"))?;
         let hint = if is_round_eval(&payload) {
+            if !handle.is_null() {
+                let state = &mut *(handle as *mut CoachHandle);
+                state.tracker.reset();
+            }
             format_cash_out(raw, &payload)
         } else {
             if handle.is_null() {
                 return Err("policy handle is null".into());
             }
-            let policy = &mut *(handle as *mut OnnxPolicy);
-            match build_from_public_json(&payload) {
-                Ok(bundle) => match advise(policy, &bundle, (top_k as usize).max(1)) {
+            let state = &mut *(handle as *mut CoachHandle);
+            let joker_moves = state.tracker.observe(&payload);
+            match build_from_public_json_with_joker_moves(&payload, joker_moves) {
+                Ok(bundle) => match advise(&mut state.policy, &bundle, (top_k as usize).max(1)) {
                     Ok(advice) => format_advice(&advice, &payload, raw),
                     Err(e) => format_unsupported(raw, &payload, &e),
                 },
@@ -112,7 +126,7 @@ pub unsafe extern "C" fn balatro_coach_free_string(ptr: *mut c_char) {
 pub unsafe extern "C" fn balatro_coach_destroy(handle: *mut c_void) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            drop(Box::from_raw(handle as *mut OnnxPolicy))
+            drop(Box::from_raw(handle as *mut CoachHandle))
         }));
     }
 }

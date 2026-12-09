@@ -192,11 +192,18 @@ pub fn detect_phase(payload: &Value) -> Result<CoachPhase, String> {
 }
 
 pub fn build_from_public_json(payload: &Value) -> Result<CoachObsBundle, String> {
+    build_from_public_json_with_joker_moves(payload, 0)
+}
+
+pub fn build_from_public_json_with_joker_moves(
+    payload: &Value,
+    joker_moves: u32,
+) -> Result<CoachObsBundle, String> {
     let normalized = normalize_public_payload(payload);
     let phase = detect_phase(&normalized)?;
     let config = EnvConfig::default().with_obs_version(5);
 
-    let env = match phase {
+    let mut env = match phase {
         CoachPhase::Playing => {
             let public: PublicPlaying = serde_json::from_value(normalized)
                 .map_err(|e| format!("failed to parse PublicPlaying: {e}"))?;
@@ -219,6 +226,7 @@ pub fn build_from_public_json(payload: &Value) -> Result<CoachObsBundle, String>
         }
     };
 
+    env.joker_moves = joker_moves;
     let tensors = OnnxObsTensors::from(env.obs());
     let masks = CoachMasks::from(&env.obs_masks());
 
