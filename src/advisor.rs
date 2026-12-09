@@ -9,15 +9,21 @@ use balatro_coach_obs::json_input::{CoachObsBundle, CoachPhase};
 use balatro_coach_obs::spec::HAND_WINDOW;
 use balatro_coach_obs::subsets;
 use balatro_coach_obs::tensors::{
-    ACTION_BUY_AND_USE, ACTION_BUY_SHOP, ACTION_CASH_OUT, ACTION_DISCARD, ACTION_MOVE_JOKER,
-    ACTION_NEXT_ROUND, ACTION_OPEN_PACK, ACTION_PICK_PACK, ACTION_PLAY, ACTION_REACH,
-    ACTION_REROLL_BOSS, ACTION_REROLL_SHOP, ACTION_SELECT_BLIND, ACTION_SELL_CONSUMABLE,
-    ACTION_SELL_JOKER, ACTION_SKIP_BLIND, ACTION_SKIP_PACK, ACTION_USE_CONSUMABLE,
+    OnnxObsTensors, ACTION_BUY_AND_USE, ACTION_BUY_SHOP, ACTION_CASH_OUT, ACTION_DISCARD,
+    ACTION_MOVE_JOKER, ACTION_NEXT_ROUND, ACTION_OPEN_PACK, ACTION_PICK_PACK, ACTION_PLAY,
+    ACTION_REACH, ACTION_REROLL_BOSS, ACTION_REROLL_SHOP, ACTION_SELECT_BLIND,
+    ACTION_SELL_CONSUMABLE, ACTION_SELL_JOKER, ACTION_SKIP_BLIND, ACTION_SKIP_PACK,
+    ACTION_USE_CONSUMABLE,
 };
 use balatro_engine::card::{Card, Enhancement, Seal};
 use balatro_engine::consumables::highlight_limits;
-use balatro_engine::game::Game;
+use balatro_engine::game::{Game, State};
+use balatro_engine::item_gen::center_set;
 use balatro_engine::preview::{PlayPreview, Subset};
+use balatro_engine::tactics::{
+    Choice as TacticsChoice, Scope as TacticsScope, Tactician, TacticianKind, TacticsConfig,
+    MAX_SLOTS as TACTICS_MAX_SLOTS,
+};
 use serde_json::Value;
 
 use crate::onnx_policy::{
@@ -28,11 +34,16 @@ use crate::onnx_policy::{
 pub struct AdviseOptions {
     /// Enable Phase 2 deterministic solvers (joker order, card order, `shortcut_clear` lethal).
     pub use_solvers: bool,
+    /// Enable Phase 3 leak-free, latency-bounded inference-time search.
+    pub use_search: bool,
 }
 
 impl Default for AdviseOptions {
     fn default() -> Self {
-        Self { use_solvers: true }
+        Self {
+            use_solvers: true,
+            use_search: false,
+        }
     }
 }
 
@@ -320,16 +331,453 @@ pub fn advise_with_options(
 ) -> Result<AdviceResult, String> {
     let t0 = Instant::now();
     let out = policy.infer(&bundle.tensors)?;
-    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    decode_policy_outputs(&out, bundle, top_k, latency_ms, opts)
+    let mut res = if opts.use_search {
+        let mut eval_fn = |t: &OnnxObsTensors| policy.infer(t).map(|o| o.value);
+        decode_policy_outputs_with_value_eval(&out, bundle, top_k, 0.0, opts, Some(&mut eval_fn))?
+    } else {
+        decode_policy_outputs_with_value_eval(&out, bundle, top_k, 0.0, opts, None)?
+    };
+    res.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(res)
 }
 
+#[allow(dead_code)]
 fn decode_policy_outputs(
     out: &PolicyOutputs,
     bundle: &CoachObsBundle,
     top_k: usize,
     latency_ms: f64,
     opts: AdviseOptions,
+) -> Result<AdviceResult, String> {
+    decode_policy_outputs_with_value_eval(out, bundle, top_k, latency_ms, opts, None)
+}
+
+const SHOP_EXTRA_VOUCHER_ROW0: usize = 4;
+const SHOP_VOUCHER_ROW: usize = 6;
+const N_SHOP: usize = 7;
+
+fn arrange_play_positions_in_game(g: &mut Game, ordered_positions: &[usize]) {
+    if ordered_positions.len() <= 1 {
+        return;
+    }
+    let is_sorted = ordered_positions.windows(2).all(|w| w[0] < w[1]);
+    if is_sorted {
+        return;
+    }
+    let mut slots = ordered_positions.to_vec();
+    slots.sort_unstable();
+    let cloned: Vec<Card> = ordered_positions.iter().map(|&idx| g.hand[idx]).collect();
+    for (slot, card) in slots.into_iter().zip(cloned.into_iter()) {
+        g.hand[slot] = card;
+    }
+}
+
+/// Strictly leak-free 2-hand visible-hand lethal search for `hands_left == 2`.
+///
+/// Clears `sim.deck.cards` before simulating the first play so ZERO hidden deck
+/// cards can ever be drawn; only cards currently face-up in `game.hand` are used.
+fn find_two_hand_visible_lethal(
+    game: &Game,
+    play_previews: &[(Vec<usize>, PlayPreview, f32)],
+) -> Option<(Vec<usize>, PlayPreview)> {
+    if game.hands_left != 2
+        || game.hand.len() < 2
+        || game.hand.iter().any(|c| c.face_down)
+        || game.blind.as_ref().is_some_and(|b| b.key == "bl_hook")
+    {
+        return None;
+    }
+
+    // Collect deterministic non-clearing candidates: top-16 by score + top-4 by policy prob.
+    let mut det: Vec<(usize, f64, f32)> = play_previews
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, pv, _))| {
+            pv.valid
+                && !pv.debuffed_hand
+                && !pv.clears_blind
+                && !pv.luck_dependent
+                && !pv.pre_scoring_random
+                && !pv.played_face_down
+                && !pv.held_hidden_matters
+                && pv.score > 0.0
+        })
+        .map(|(i, (_, pv, prob))| (i, pv.score, *prob))
+        .collect();
+    if det.is_empty() {
+        return None;
+    }
+
+    det.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+    let mut cand_indices: Vec<usize> = det.iter().take(16).map(|&(i, _, _)| i).collect();
+    det.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
+    for &(i, _, _) in det.iter().take(4) {
+        if !cand_indices.contains(&i) {
+            cand_indices.push(i);
+        }
+    }
+
+    let mut best: Option<((i64, i32, i64, f32), Vec<usize>, PlayPreview)> = None;
+    let mut pv2_buf: Vec<PlayPreview> = Vec::new();
+
+    for idx in cand_indices {
+        let (ref pos1, pv1, prob1) = play_previews[idx];
+        let (ordered_pos1, pv1_eff) = if pos1.len() > 1 {
+            if let Some(bco) = game.best_card_order(pos1) {
+                if bco.changed {
+                    (bco.order.played, bco.preview)
+                } else {
+                    (pos1.clone(), bco.preview)
+                }
+            } else {
+                (pos1.clone(), pv1)
+            }
+        } else {
+            (pos1.clone(), pv1)
+        };
+
+        let mut sim = game.clone();
+        // CRITICAL: remove all draw-pile cards so play() cannot leak or draw hidden cards.
+        sim.deck.cards.clear();
+        arrange_play_positions_in_game(&mut sim, &ordered_pos1);
+        let mut sorted1 = ordered_pos1.clone();
+        sorted1.sort_unstable();
+        sim.play(sorted1);
+
+        if sim.state != State::SelectingHand || sim.hand.is_empty() || sim.hands_left == 0 {
+            continue;
+        }
+        if sim.hand.iter().any(|c| c.face_down) {
+            continue;
+        }
+
+        let rem_n = sim.hand.len().min(TACTICS_MAX_SLOTS);
+        let mut subs2: Vec<Subset> = Vec::new();
+        for size in 1..=5usize.min(rem_n) {
+            let mut c: Vec<usize> = (0..size).collect();
+            loop {
+                if let Some(sub) = Subset::from_positions(&c) {
+                    subs2.push(sub);
+                }
+                let mut k = size;
+                let mut advanced = false;
+                while k > 0 {
+                    k -= 1;
+                    if c[k] < rem_n - size + k {
+                        c[k] += 1;
+                        for m in k + 1..size {
+                            c[m] = c[m - 1] + 1;
+                        }
+                        advanced = true;
+                        break;
+                    }
+                }
+                if !advanced {
+                    break;
+                }
+            }
+        }
+        if subs2.is_empty() {
+            continue;
+        }
+
+        sim.preview_subset_list_best_order(&subs2, &mut pv2_buf);
+        let best_pv2 = pv2_buf
+            .iter()
+            .filter(|pv2| {
+                pv2.valid
+                    && !pv2.debuffed_hand
+                    && pv2.clears_blind
+                    && !pv2.luck_dependent
+                    && !pv2.pre_scoring_random
+                    && !pv2.played_face_down
+                    && !pv2.held_hidden_matters
+            })
+            .max_by(|a, b| a.score.total_cmp(&b.score));
+
+        let Some(pv2) = best_pv2 else {
+            continue;
+        };
+
+        let mut net_dollars = (pv1_eff.dollars - pv1_eff.tooth_cost) + (pv2.dollars - pv2.tooth_cost);
+        if pv1_eff.ox_zeroes_dollars || pv2.ox_zeroes_dollars {
+            net_dollars -= game.dollars.max(0.0);
+        }
+        let mut glass1 = 0i32;
+        for &slot in &ordered_pos1 {
+            if let Some(c) = game.hand.get(slot) {
+                let is_scoring = slot < 32 && (pv1_eff.scoring_mask & (1u32 << slot)) != 0;
+                if is_scoring && c.enhancement == Enhancement::Glass && !c.debuff {
+                    glass1 += 1;
+                }
+            }
+        }
+        let total_score = (pv1_eff.score + pv2.score).round() as i64;
+        let key = ((net_dollars * 100.0).round() as i64, -glass1, total_score, prob1);
+        if best.as_ref().is_none_or(|(bk, _, _)| key > *bk) {
+            best = Some((key, ordered_pos1, pv1_eff));
+        }
+    }
+
+    best.map(|(_, pos, pv)| (pos, pv))
+}
+
+/// Deterministic public-state seed for leak-free `Tactician` rollouts.
+fn public_tactics_seed(game: &Game) -> u64 {
+    let mut h = DefaultHasher::new();
+    game.ante.hash(&mut h);
+    game.round.hash(&mut h);
+    game.hands_left.hash(&mut h);
+    game.discards_left.hash(&mut h);
+    game.chips.to_bits().hash(&mut h);
+    game.hand.len().hash(&mut h);
+    for c in &game.hand {
+        c.face_down.hash(&mut h);
+        if !c.face_down {
+            c.id.hash(&mut h);
+            (c.suit as u8).hash(&mut h);
+            (c.enhancement as u8).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Run leak-free `Tactician` on final-hand crisis (`hands_left == 1`, no 1-hand lethal).
+fn find_final_hand_tactician_override(
+    bundle: &CoachObsBundle,
+    type_mask: &[bool],
+) -> Option<Recommendation> {
+    let game = &bundle.env.game;
+    if game.hands_left != 1 || game.hand.is_empty() || game.hand.len() > TACTICS_MAX_SLOTS {
+        return None;
+    }
+    let scope = if game.discards_left > 0 && type_mask[ACTION_DISCARD] {
+        TacticsScope::Hand
+    } else if type_mask[ACTION_PLAY] {
+        TacticsScope::Plays
+    } else {
+        return None;
+    };
+
+    let cfg = TacticsConfig {
+        kind: TacticianKind::Rollout,
+        k_worlds: 12,
+        max_play_cands: 8,
+        max_discard_cands: 6,
+        halving: true,
+        shortcut_clear: true,
+        stage_a_samples: 6,
+        base_samples: 1,
+        ..TacticsConfig::default()
+    };
+    let mut tac = Tactician::new(cfg);
+    let decision = tac.decide(game, public_tactics_seed(game), scope)?;
+    if decision.value <= 0.0 {
+        return None;
+    }
+
+    let (action_type, mut pos) = match decision.choice {
+        TacticsChoice::Play(p) => (ACTION_PLAY, p),
+        TacticsChoice::Discard(p) => (ACTION_DISCARD, p),
+    };
+    if pos.is_empty() || pos.len() > 5 || !type_mask[action_type] {
+        return None;
+    }
+    pos.sort_unstable();
+
+    // Verify exact legality against the policy's action mask (respecting hand permutation & forced cards).
+    let perm = bundle.env.hand_perm();
+    let table = subsets::table();
+    let mask = if action_type == ACTION_PLAY {
+        &bundle.masks.play_mask
+    } else {
+        &bundle.masks.discard_mask
+    };
+    let is_legal = mask.iter().enumerate().any(|(sub_idx, &ok)| {
+        if !ok {
+            return false;
+        }
+        let sub = &table[sub_idx];
+        if sub.len as usize != pos.len() {
+            return false;
+        }
+        let mut mapped: Vec<usize> = sub.idx[..sub.len as usize]
+            .iter()
+            .map(|&s| perm.map(s as usize))
+            .collect();
+        mapped.sort_unstable();
+        mapped == pos
+    });
+    if !is_legal {
+        return None;
+    }
+
+    Some(Recommendation {
+        action_type,
+        kind: action_kind(action_type).into(),
+        prob: 1.0,
+        positions: pos,
+        slot: None,
+        move_to: None,
+        targets: Vec::new(),
+        hand_name: None,
+        expected_chips: None,
+    })
+}
+
+fn shop_voucher_index(game: &Game, slot: usize) -> Option<usize> {
+    if slot == SHOP_VOUCHER_ROW {
+        Some(0)
+    } else if slot >= N_SHOP {
+        Some(1 + (SHOP_VOUCHER_ROW - SHOP_EXTRA_VOUCHER_ROW0) + (slot - N_SHOP))
+    } else if slot >= SHOP_EXTRA_VOUCHER_ROW0
+        && slot >= game.shop.as_ref().map_or(0, |s| s.jokers.len())
+    {
+        Some(1 + (slot - SHOP_EXTRA_VOUCHER_ROW0))
+    } else {
+        None
+    }
+}
+
+/// Returns true iff applying `rec` in `CoachPhase::Shop` is strictly deterministic
+/// (samples ZERO hidden RNG).
+fn is_deterministic_shop_action(game: &Game, rec: &Recommendation) -> bool {
+    match rec.action_type {
+        ACTION_BUY_SHOP => {
+            let Some(slot) = rec.slot else { return false };
+            let Some(ref shop) = game.shop else { return false };
+            if let Some(v_idx) = shop_voucher_index(game, slot) {
+                let v = if v_idx == 0 {
+                    shop.voucher.as_ref()
+                } else {
+                    shop.extra_vouchers.get(v_idx - 1)
+                };
+                let Some(v) = v else { return false };
+                // Overstock immediately generates a new random shop card.
+                v.center_key != "v_overstock_norm" && v.center_key != "v_overstock_plus"
+            } else {
+                slot < shop.jokers.len()
+            }
+        }
+        ACTION_SELL_JOKER => {
+            let Some(slot) = rec.slot else { return false };
+            let Some(j) = game.jokers.get(slot) else { return false };
+            // Invisible Joker duplicates a random owned joker when sold at >= 2 rounds.
+            !(j.kind.key() == "j_invisible" && j.invis_rounds >= 2)
+        }
+        ACTION_SELL_CONSUMABLE => rec.slot.is_some_and(|s| s < game.consumables.len()),
+        ACTION_NEXT_ROUND => {
+            // Perkeo copies a random consumable on end_shop when >1 consumables are held.
+            let has_perkeo = game.jokers.iter().any(|j| j.kind.key() == "j_perkeo" && !j.debuff);
+            !(has_perkeo && game.consumables.len() > 1)
+        }
+        _ => false,
+    }
+}
+
+fn apply_deterministic_shop_action(game: &mut Game, rec: &Recommendation) -> bool {
+    match rec.action_type {
+        ACTION_BUY_SHOP => {
+            let Some(slot) = rec.slot else { return false };
+            if let Some(v_idx) = shop_voucher_index(game, slot) {
+                game.buy_voucher_at(v_idx)
+            } else {
+                let Some(key) = game
+                    .shop
+                    .as_ref()
+                    .and_then(|s| s.jokers.get(slot))
+                    .map(|c| c.center_key.clone())
+                else {
+                    return false;
+                };
+                match center_set(&key).unwrap_or("Default") {
+                    "Joker" => game.buy_joker(slot),
+                    "Tarot" | "Planet" | "Spectral" => game.buy_consumable(slot),
+                    _ => game.buy_playing_card(slot),
+                }
+            }
+        }
+        ACTION_SELL_JOKER => rec.slot.is_some_and(|s| game.sell_joker(s)),
+        ACTION_SELL_CONSUMABLE => rec.slot.is_some_and(|s| game.sell_consumable(s)),
+        ACTION_NEXT_ROUND => {
+            game.end_shop();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 1-ply `value`-head reranking across top-K deterministic Shop candidates when the
+/// policy is uncertain (`recs[0].prob < 0.80`) and `recs[0]` itself is deterministic.
+fn rerank_shop_by_value_head(
+    bundle: &CoachObsBundle,
+    recs: &mut [Recommendation],
+    eval_child_value: &mut dyn FnMut(&OnnxObsTensors) -> Result<f32, String>,
+) {
+    if recs.len() < 2 || recs[0].prob >= 0.80 {
+        return;
+    }
+    if !is_deterministic_shop_action(&bundle.env.game, &recs[0]) {
+        return;
+    }
+
+    let mut det_indices: Vec<usize> = Vec::with_capacity(4);
+    for (idx, r) in recs.iter().enumerate() {
+        if is_deterministic_shop_action(&bundle.env.game, r) {
+            det_indices.push(idx);
+            if det_indices.len() == 4 {
+                break;
+            }
+        }
+    }
+    if det_indices.len() < 2 {
+        return;
+    }
+
+    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(det_indices.len());
+    for idx in det_indices {
+        let mut child_env = bundle.env.clone();
+        child_env.joker_moves = 0;
+        if !apply_deterministic_shop_action(&mut child_env.game, &recs[idx]) {
+            continue;
+        }
+        let child_tensors = OnnxObsTensors::from(child_env.obs());
+        if let Ok(v) = eval_child_value(&child_tensors) {
+            if v.is_finite() {
+                scored.push((idx, v));
+            }
+        }
+    }
+
+    let Some(&(_, top_val)) = scored.iter().find(|&&(i, _)| i == 0) else {
+        return;
+    };
+    let Some(&(best_idx, best_val)) = scored
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+    else {
+        return;
+    };
+
+    // Margin guard so value-head noise does not override close policy calls.
+    if best_idx != 0 && best_val > top_val + 0.03 {
+        let winner = recs[best_idx].clone();
+        for i in (1..=best_idx).rev() {
+            recs[i] = recs[i - 1].clone();
+        }
+        recs[0] = winner;
+        let max_p = recs.iter().map(|r| r.prob).fold(0.0f32, f32::max);
+        recs[0].prob = max_p.max(recs[0].prob);
+    }
+}
+
+fn decode_policy_outputs_with_value_eval(
+    out: &PolicyOutputs,
+    bundle: &CoachObsBundle,
+    top_k: usize,
+    latency_ms: f64,
+    opts: AdviseOptions,
+    eval_child_value: Option<&mut dyn FnMut(&OnnxObsTensors) -> Result<f32, String>>,
 ) -> Result<AdviceResult, String> {
     let type_mask = bundle.masks.effective_type_mask();
     if !type_mask.iter().any(|&v| v) {
@@ -672,8 +1120,60 @@ fn decode_policy_outputs(
                         hand_name: Some(lethal_pv.hand.name().to_string()),
                         expected_chips: Some(lethal_pv.score),
                     });
+                } else if opts.use_search {
+                    // Phase 3A: Guaranteed 2-hand visible-hand lethal (zero deck peeking).
+                    if let Some((two_pos, two_pv)) =
+                        find_two_hand_visible_lethal(&bundle.env.game, &lethal_candidates)
+                    {
+                        let mut two_set = two_pos.clone();
+                        two_set.sort_unstable();
+                        recs.retain(|r| {
+                            if r.action_type != ACTION_PLAY {
+                                return true;
+                            }
+                            let mut s = r.positions.clone();
+                            s.sort_unstable();
+                            s != two_set
+                        });
+                        solver_override = Some(Recommendation {
+                            action_type: ACTION_PLAY,
+                            kind: action_kind(ACTION_PLAY).into(),
+                            prob: 1.0,
+                            positions: two_pos,
+                            slot: None,
+                            move_to: None,
+                            targets: Vec::new(),
+                            hand_name: Some(two_pv.hand.name().to_string()),
+                            expected_chips: Some(two_pv.score),
+                        });
+                    }
                 }
             }
+        }
+    }
+
+    // Phase 3B: Final-hand crisis Tactician search (`hands_left == 1`, no 1-hand lethal).
+    if opts.use_search
+        && solver_override.is_none()
+        && bundle.phase == CoachPhase::Playing
+        && matches!(
+            winning_action_type.map(|(at, _)| at),
+            Some(ACTION_PLAY | ACTION_DISCARD)
+        )
+    {
+        if let Some(tac_rec) = find_final_hand_tactician_override(bundle, &type_mask) {
+            let mut tac_set = tac_rec.positions.clone();
+            tac_set.sort_unstable();
+            let tac_at = tac_rec.action_type;
+            recs.retain(|r| {
+                if r.action_type != tac_at {
+                    return true;
+                }
+                let mut s = r.positions.clone();
+                s.sort_unstable();
+                s != tac_set
+            });
+            solver_override = Some(tac_rec);
         }
     }
 
@@ -683,6 +1183,16 @@ fn decode_policy_outputs(
             .then_with(|| type_probs[b.action_type].total_cmp(&type_probs[a.action_type]))
             .then_with(|| a.action_type.cmp(&b.action_type))
     });
+
+    // Phase 3C: Shop 1-ply value-head reranking across top-K deterministic Shop actions.
+    if opts.use_search
+        && solver_override.is_none()
+        && bundle.phase == CoachPhase::Shop
+    {
+        if let Some(eval_fn) = eval_child_value {
+            rerank_shop_by_value_head(bundle, &mut recs, eval_fn);
+        }
+    }
     if let Some(ovr) = solver_override {
         for r in &mut recs {
             r.prob = r.prob.min(0.999);
@@ -1221,7 +1731,7 @@ mod step_a_tests {
             &bundle,
             4,
             0.1,
-            AdviseOptions { use_solvers: false },
+            AdviseOptions { use_solvers: false, use_search: false },
         )
         .expect("decode");
         assert_eq!(
@@ -1272,7 +1782,7 @@ mod step_a_tests {
             &bundle,
             4,
             0.1,
-            AdviseOptions { use_solvers: false },
+            AdviseOptions { use_solvers: false, use_search: false },
         )
         .expect("decode");
         assert_eq!(
@@ -1331,7 +1841,7 @@ mod step_a_tests {
             &bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: false },
+            AdviseOptions { use_solvers: false, use_search: false },
         )
         .expect("decode pack aura");
         assert_eq!(res.recommendations[0].action_type, ACTION_PICK_PACK);
@@ -1382,7 +1892,7 @@ mod step_a_tests {
             &use_bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: true },
+            AdviseOptions { use_solvers: true, use_search: false },
         )
         .expect("decode use aura");
         assert_eq!(use_res.recommendations[0].action_type, ACTION_USE_CONSUMABLE);
@@ -1436,7 +1946,7 @@ mod step_a_tests {
             &bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: true },
+            AdviseOptions { use_solvers: true, use_search: false },
         )
         .expect("decode cons");
         assert_eq!(
@@ -1455,7 +1965,7 @@ mod step_a_tests {
             &bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: true },
+            AdviseOptions { use_solvers: true, use_search: false },
         )
         .expect("decode play");
         assert_eq!(res_play.recommendations[0].action_type, ACTION_PLAY);
@@ -1463,6 +1973,137 @@ mod step_a_tests {
             !res_play.recommendations[0].positions.contains(&4),
             "shortcut_clear must hold Gold Card (slot 4), got {:?}",
             res_play.recommendations[0].positions
+        );
+    }
+
+    #[test]
+    fn phase3_two_hand_visible_lethal_finds_guaranteed_split() {
+        // Requirement = 130, hands_left = 2, discards_left = 1.
+        // Hand has Pair of Aces (10 + 11 + 11 = 32 * 2 = 64) and Pair of Kings (10 + 10 + 10 = 30 * 2 = 60) ->
+        // Wait: Two Pair AAKK = (20 + 22 + 20) * 2 = 124 (not lethal in 1 hand!).
+        // Even better: Pair of Aces + Pair of Kings + Pair of Queens:
+        // Two Pair AAKK = 124, Pair of Queens = (10 + 20) * 2 = 60 -> 124 + 60 = 184 >= 150!
+        // Whereas if you play 5 cards (AAKKQ), you only leave 1 Queen (High Card = 15) -> 124 + 15 = 139 < 150!
+        // So 2-hand visible lethal MUST NOT dump the second Queen!
+        let payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Playing",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind": "bl_small",
+            "blind_states": ["Current", "Upcoming", "Upcoming"],
+            "chips": 0.0,
+            "requirement": 150.0,
+            "hands_left": 2,
+            "discards_left": 1,
+            "hands_played": 2,
+            "discards_used": 0,
+            "money": 4.0,
+            "hand_limit": 8,
+            "cards": [
+                {"visible": true, "rank": "Ace", "suit": "Spades"},
+                {"visible": true, "rank": "Ace", "suit": "Hearts"},
+                {"visible": true, "rank": "King", "suit": "Clubs"},
+                {"visible": true, "rank": "King", "suit": "Diamonds"},
+                {"visible": true, "rank": "Queen", "suit": "Spades"},
+                {"visible": true, "rank": "Queen", "suit": "Hearts"}
+            ],
+            "discarded": [],
+            "deck_cards": [
+                {"visible": true, "rank": "2", "suit": "Clubs"},
+                {"visible": true, "rank": "3", "suit": "Diamonds"}
+            ],
+            "deck_count": 2,
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let bundle = build_from_public_json(&payload).expect("build bundle");
+        let mut out = zero_policy_outputs();
+        // Policy wants to Discard, risking bricking, when guaranteed 2-hand lethal exists!
+        out.type_logits[ACTION_DISCARD] = 2.0;
+        out.type_logits[ACTION_PLAY] = 0.0;
+
+        let res = decode_policy_outputs(
+            &out,
+            &bundle,
+            3,
+            0.1,
+            AdviseOptions {
+                use_solvers: true,
+                use_search: true,
+            },
+        )
+        .expect("decode phase3");
+        assert_eq!(
+            res.recommendations[0].action_type, ACTION_PLAY,
+            "Phase 3 2-hand visible lethal should override risky Discard with guaranteed Play"
+        );
+        // Must play at most 4 cards (leaving a Pair for the second hand), never 5 cards.
+        assert!(
+            res.recommendations[0].positions.len() <= 4,
+            "must leave a Pair for hand 2, played {:?}",
+            res.recommendations[0].positions
+        );
+    }
+
+    #[test]
+    fn phase3_shop_value_reranking_respects_determinism_and_margin() {
+        let payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Shop",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind_states": ["Defeated", "Upcoming", "Upcoming"],
+            "money": 10.0,
+            "deck_count": 52,
+            "shop_cards": [
+                {"key": "j_joker", "cost": 2},
+                {"key": "j_greedy_joker", "cost": 5}
+            ],
+            "shop_vouchers": [],
+            "shop_boosters": [],
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let bundle = build_from_public_json(&payload).expect("build shop bundle");
+        let mut out = zero_policy_outputs();
+        // Policy slightly prefers Buy slot 0 (prob ~0.55) over Buy slot 1 / Next Round.
+        out.type_logits[ACTION_BUY_SHOP] = 0.55f32.ln();
+        out.type_logits[ACTION_NEXT_ROUND] = 0.45f32.ln();
+        out.ptr_logits[3 * PTR_WIDTH] = 0.2;
+        out.ptr_logits[3 * PTR_WIDTH + 1] = 0.0;
+
+        // Mock value head strongly favors the child state after Next Round (which enters BlindSelect,
+        // i.e. phase != Shop). Let's score calls in order:
+        // cand 0 (Buy slot 0) -> 0.40, cand 1 (Buy slot 1) -> 0.85, cand 2 (Next Round) -> 0.30.
+        let mut call_idx = 0usize;
+        let mock_vals = [0.40f32, 0.85f32, 0.30f32];
+        let mut eval_fn = |_t: &OnnxObsTensors| -> Result<f32, String> {
+            let v = mock_vals.get(call_idx).copied().unwrap_or(0.0);
+            call_idx += 1;
+            Ok(v)
+        };
+
+        let res = decode_policy_outputs_with_value_eval(
+            &out,
+            &bundle,
+            4,
+            0.1,
+            AdviseOptions {
+                use_solvers: true,
+                use_search: true,
+            },
+            Some(&mut eval_fn),
+        )
+        .expect("decode shop rerank");
+
+        assert_eq!(res.recommendations[0].action_type, ACTION_BUY_SHOP);
+        assert_eq!(
+            res.recommendations[0].slot,
+            Some(1),
+            "Shop 1-ply value reranking should promote slot 1 (val 0.85 > 0.40 + 0.03)"
         );
     }
 }

@@ -847,101 +847,241 @@ fn run_suite(
     stats
 }
 
-fn main() {
-    let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
-    let mut n_white: u32 = 32;
-    let mut n_gold: u32 = 32;
-    let mut unlock_mode = UnlockMode::Random;
-    let mut use_solvers = true;
-    let mut min_white_wr: Option<f64> = None;
-    let mut min_gold_wr: Option<f64> = None;
-    let mut max_exec_errors: Option<usize> = None;
-    let mut max_abstains: Option<usize> = None;
-    let mut max_loops: Option<usize> = None;
+#[derive(Debug, Default, Clone, PartialEq)]
+struct GateThresholds {
+    /// Minimum White Stake win rate in percent (`0.0..=100.0`).
+    min_white_wr_pct: Option<f64>,
+    /// Minimum Gold Stake win rate in percent (`0.0..=100.0`).
+    min_gold_wr_pct: Option<f64>,
+    max_exec_errors: Option<usize>,
+    max_abstains: Option<usize>,
+    max_step_caps: Option<usize>,
+}
 
-    let mut args = std::env::args().skip(1);
+impl GateThresholds {
+    fn is_any_set(&self) -> bool {
+        self.min_white_wr_pct.is_some()
+            || self.min_gold_wr_pct.is_some()
+            || self.max_exec_errors.is_some()
+            || self.max_abstains.is_some()
+            || self.max_step_caps.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CliArgs {
+    model_path: PathBuf,
+    n_white: u32,
+    n_gold: u32,
+    unlock_mode: UnlockMode,
+    use_solvers: bool,
+    use_search: bool,
+    gate: GateThresholds,
+}
+
+/// Parse a win-rate threshold as either a fraction (`0.0..=1.0`, e.g. `0.85` -> `85.0%`)
+/// or a percentage (`(1.0..=100.0]`, e.g. `85` -> `85.0%`).
+fn parse_wr_threshold(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|e| format!("invalid win-rate threshold '{raw}': {e}"))?;
+    if !val.is_finite() || val < 0.0 || val > 100.0 {
+        return Err(format!(
+            "win-rate threshold '{raw}' out of range (expected 0.0..=1.0 or 0..=100)"
+        ));
+    }
+    if val <= 1.0 {
+        Ok(val * 100.0)
+    } else {
+        Ok(val)
+    }
+}
+
+fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
+    let mut cfg = CliArgs {
+        model_path: PathBuf::from(DEFAULT_MODEL_PATH),
+        n_white: 32,
+        n_gold: 32,
+        unlock_mode: UnlockMode::Random,
+        use_solvers: true,
+        use_search: AdviseOptions::default().use_search,
+        gate: GateThresholds::default(),
+    };
+
+    let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => {
-                model_path = PathBuf::from(args.next().expect("--model requires a path"));
+                cfg.model_path =
+                    PathBuf::from(args.next().ok_or("--model requires a path")?);
             }
             "--white" => {
-                n_white = args.next().expect("--white requires a number").parse().expect("valid u32");
+                cfg.n_white = args
+                    .next()
+                    .ok_or("--white requires a number")?
+                    .parse()
+                    .map_err(|e| format!("invalid --white: {e}"))?;
             }
             "--gold" => {
-                n_gold = args.next().expect("--gold requires a number").parse().expect("valid u32");
+                cfg.n_gold = args
+                    .next()
+                    .ok_or("--gold requires a number")?
+                    .parse()
+                    .map_err(|e| format!("invalid --gold: {e}"))?;
             }
             "--unlocks" => {
-                let val = args.next().expect("--unlocks requires fresh|random|full");
-                unlock_mode = match val.as_str() {
+                let val = args.next().ok_or("--unlocks requires fresh|random|full")?;
+                cfg.unlock_mode = match val.as_str() {
                     "fresh" => UnlockMode::Fresh,
                     "random" => UnlockMode::Random,
                     "full" => UnlockMode::Full,
-                    other => panic!("unknown --unlocks mode '{other}' (expected fresh|random|full)"),
+                    other => {
+                        return Err(format!(
+                            "unknown --unlocks mode '{other}' (expected fresh|random|full)"
+                        ));
+                    }
                 };
             }
-            "--pure-policy" => use_solvers = false,
-            "--with-solvers" => use_solvers = true,
+            "--pure-policy" => {
+                cfg.use_solvers = false;
+                cfg.use_search = false;
+            }
+            "--with-solvers" => cfg.use_solvers = true,
+            "--with-search" => cfg.use_search = true,
+            "--no-search" => cfg.use_search = false,
             "--min-white-wr" => {
-                min_white_wr = Some(
-                    args.next()
-                        .expect("--min-white-wr requires a percentage")
-                        .parse()
-                        .expect("valid f64"),
-                );
+                let raw = args.next().ok_or("--min-white-wr requires a value")?;
+                cfg.gate.min_white_wr_pct = Some(parse_wr_threshold(&raw)?);
             }
             "--min-gold-wr" => {
-                min_gold_wr = Some(
-                    args.next()
-                        .expect("--min-gold-wr requires a percentage")
-                        .parse()
-                        .expect("valid f64"),
-                );
+                let raw = args.next().ok_or("--min-gold-wr requires a value")?;
+                cfg.gate.min_gold_wr_pct = Some(parse_wr_threshold(&raw)?);
             }
             "--max-exec-errors" => {
-                max_exec_errors = Some(
-                    args.next()
-                        .expect("--max-exec-errors requires a count")
-                        .parse()
-                        .expect("valid usize"),
+                let raw = args.next().ok_or("--max-exec-errors requires a count")?;
+                cfg.gate.max_exec_errors = Some(
+                    raw.parse()
+                        .map_err(|e| format!("invalid --max-exec-errors '{raw}': {e}"))?,
                 );
             }
             "--max-abstains" => {
-                max_abstains = Some(
-                    args.next()
-                        .expect("--max-abstains requires a count")
-                        .parse()
-                        .expect("valid usize"),
+                let raw = args.next().ok_or("--max-abstains requires a count")?;
+                cfg.gate.max_abstains = Some(
+                    raw.parse()
+                        .map_err(|e| format!("invalid --max-abstains '{raw}': {e}"))?,
                 );
             }
-            "--max-loops" => {
-                max_loops = Some(
-                    args.next()
-                        .expect("--max-loops requires a count")
-                        .parse()
-                        .expect("valid usize"),
+            "--max-step-caps" | "--max-loops" => {
+                let raw = args.next().ok_or("--max-step-caps requires a count")?;
+                cfg.gate.max_step_caps = Some(
+                    raw.parse()
+                        .map_err(|e| format!("invalid --max-step-caps '{raw}': {e}"))?,
                 );
             }
             other if !other.starts_with("--") => {
-                model_path = PathBuf::from(other);
+                cfg.model_path = PathBuf::from(other);
             }
-            other => panic!("unknown argument: {other}"),
+            other => return Err(format!("unknown argument: {other}")),
         }
     }
+    Ok(cfg)
+}
 
-    let mode_label = if use_solvers { "with-solvers" } else { "pure-policy" };
-    let unlock_label = match unlock_mode {
+fn evaluate_gate(
+    gate: &GateThresholds,
+    white: &SuiteStats,
+    gold: &SuiteStats,
+) -> Result<(), Vec<String>> {
+    let mut failures: Vec<String> = Vec::new();
+    if let Some(min_wr) = gate.min_white_wr_pct {
+        if white.games == 0 {
+            failures.push("--min-white-wr set but --white is 0".into());
+        } else {
+            let wr = 100.0 * (white.wins as f64) / (white.games as f64);
+            if wr + 1e-9 < min_wr {
+                failures.push(format!("White WR {wr:.1}% < min {min_wr:.1}%"));
+            }
+        }
+    }
+    if let Some(min_wr) = gate.min_gold_wr_pct {
+        if gold.games == 0 {
+            failures.push("--min-gold-wr set but --gold is 0".into());
+        } else {
+            let wr = 100.0 * (gold.wins as f64) / (gold.games as f64);
+            if wr + 1e-9 < min_wr {
+                failures.push(format!("Gold WR {wr:.1}% < min {min_wr:.1}%"));
+            }
+        }
+    }
+    let total_exec_errors = white.exec_errors + gold.exec_errors;
+    if let Some(max_err) = gate.max_exec_errors {
+        if total_exec_errors > max_err {
+            failures.push(format!("exec_errors {total_exec_errors} > max {max_err}"));
+        }
+    }
+    let total_abstains = white.abstentions + gold.abstentions;
+    if let Some(max_abs) = gate.max_abstains {
+        if total_abstains > max_abs {
+            failures.push(format!("abstains {total_abstains} > max {max_abs}"));
+        }
+    }
+    let total_step_caps = white.step_caps + gold.step_caps;
+    if let Some(max_caps) = gate.max_step_caps {
+        if total_step_caps > max_caps {
+            failures.push(format!("step_caps {total_step_caps} > max {max_caps}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
+fn main() {
+    let cfg = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("argument error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let mode_label = match (cfg.use_solvers, cfg.use_search) {
+        (false, false) => "pure-policy",
+        (true, false) => "with-solvers",
+        (true, true) => "with-solvers+search",
+        (false, true) => "pure-policy+search",
+    };
+    let unlock_label = match cfg.unlock_mode {
         UnlockMode::Fresh => "fresh",
         UnlockMode::Random => "random",
         UnlockMode::Full => "full",
     };
-    let opts = AdviseOptions { use_solvers };
+    let opts = AdviseOptions {
+        use_solvers: cfg.use_solvers,
+        use_search: cfg.use_search,
+    };
 
-    let mut policy = OnnxPolicy::load(&model_path).expect("load ONNX model");
+    let mut policy = OnnxPolicy::load(&cfg.model_path).expect("load ONNX model");
     let t_all = Instant::now();
 
-    let white = run_suite(&mut policy, "White", 1, 1000..1000 + n_white, unlock_mode, opts);
-    let gold = run_suite(&mut policy, "Gold", 8, 2000..2000 + n_gold, unlock_mode, opts);
+    let white = run_suite(
+        &mut policy,
+        "White",
+        1,
+        1000..1000 + cfg.n_white,
+        cfg.unlock_mode,
+        opts,
+    );
+    let gold = run_suite(
+        &mut policy,
+        "Gold",
+        8,
+        2000..2000 + cfg.n_gold,
+        cfg.unlock_mode,
+        opts,
+    );
 
     println!(
         "=== Paired Fixed-Seed Benchmark [{mode_label}, unlocks={unlock_label}] ({:.1}s) ===",
@@ -970,58 +1110,113 @@ fn main() {
         );
     }
 
-    let any_gate = min_white_wr.is_some()
-        || min_gold_wr.is_some()
-        || max_exec_errors.is_some()
-        || max_abstains.is_some()
-        || max_loops.is_some();
+    if cfg.gate.is_any_set() {
+        match evaluate_gate(&cfg.gate, &white, &gold) {
+            Ok(()) => {
+                println!("GATE PASS: all regression thresholds satisfied");
+            }
+            Err(failures) => {
+                for f in &failures {
+                    eprintln!("GATE FAIL: {f}");
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+}
 
-    if any_gate {
-        let mut failures: Vec<String> = Vec::new();
-        if let Some(min_wr) = min_white_wr {
-            if white.games == 0 {
-                failures.push("--min-white-wr set but --white is 0".into());
-            } else {
-                let wr = 100.0 * (white.wins as f64) / (white.games as f64);
-                if wr + 1e-9 < min_wr {
-                    failures.push(format!("White WR {wr:.1}% < min {min_wr:.1}%"));
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_stats(name: &'static str, games: usize, wins: usize) -> SuiteStats {
+        SuiteStats {
+            name,
+            games,
+            wins,
+            ante_sum: games * 8,
+            decisions: games * 100,
+            decision_ms_sum: games as f64 * 100.0,
+            abstentions: 0,
+            exec_errors: 0,
+            step_caps: 0,
+            move_joker_actions: 0,
         }
-        if let Some(min_wr) = min_gold_wr {
-            if gold.games == 0 {
-                failures.push("--min-gold-wr set but --gold is 0".into());
-            } else {
-                let wr = 100.0 * (gold.wins as f64) / (gold.games as f64);
-                if wr + 1e-9 < min_wr {
-                    failures.push(format!("Gold WR {wr:.1}% < min {min_wr:.1}%"));
-                }
-            }
-        }
-        let total_exec_errors = white.exec_errors + gold.exec_errors;
-        if let Some(max_err) = max_exec_errors {
-            if total_exec_errors > max_err {
-                failures.push(format!("exec_errors {total_exec_errors} > max {max_err}"));
-            }
-        }
-        let total_abstains = white.abstentions + gold.abstentions;
-        if let Some(max_abs) = max_abstains {
-            if total_abstains > max_abs {
-                failures.push(format!("abstains {total_abstains} > max {max_abs}"));
-            }
-        }
-        let total_loops = white.step_caps + gold.step_caps;
-        if let Some(max_l) = max_loops {
-            if total_loops > max_l {
-                failures.push(format!("loop/step_caps {total_loops} > max {max_l}"));
-            }
-        }
-        if !failures.is_empty() {
-            for f in &failures {
-                eprintln!("GATE FAIL: {f}");
-            }
-            std::process::exit(1);
-        }
-        println!("GATE PASS: all regression thresholds satisfied");
+    }
+
+    #[test]
+    fn parses_wr_thresholds_as_fraction_or_percent() {
+        assert!((parse_wr_threshold("0.85").unwrap() - 85.0).abs() < 1e-9);
+        assert!((parse_wr_threshold("1.0").unwrap() - 100.0).abs() < 1e-9);
+        assert!((parse_wr_threshold("0.0").unwrap() - 0.0).abs() < 1e-9);
+        assert!((parse_wr_threshold("85").unwrap() - 85.0).abs() < 1e-9);
+        assert!((parse_wr_threshold("22.5").unwrap() - 22.5).abs() < 1e-9);
+        assert!(parse_wr_threshold("-0.1").is_err());
+        assert!(parse_wr_threshold("101").is_err());
+        assert!(parse_wr_threshold("NaN").is_err());
+    }
+
+    #[test]
+    fn parses_gate_and_search_cli_flags() {
+        let args: Vec<String> = [
+            "--white",
+            "32",
+            "--gold",
+            "64",
+            "--unlocks",
+            "random",
+            "--with-solvers",
+            "--with-search",
+            "--min-white-wr",
+            "0.85",
+            "--min-gold-wr",
+            "20",
+            "--max-exec-errors",
+            "0",
+            "--max-abstains",
+            "0",
+            "--max-step-caps",
+            "0",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = parse_cli_args(args).expect("parse cli args");
+        assert_eq!(cfg.n_white, 32);
+        assert_eq!(cfg.n_gold, 64);
+        assert!(cfg.use_solvers);
+        assert!(cfg.use_search);
+        assert_eq!(cfg.gate.min_white_wr_pct, Some(85.0));
+        assert_eq!(cfg.gate.min_gold_wr_pct, Some(20.0));
+        assert_eq!(cfg.gate.max_exec_errors, Some(0));
+        assert_eq!(cfg.gate.max_abstains, Some(0));
+        assert_eq!(cfg.gate.max_step_caps, Some(0));
+    }
+
+    #[test]
+    fn evaluate_gate_passes_and_fails_with_clear_messages() {
+        let gate = GateThresholds {
+            min_white_wr_pct: Some(85.0),
+            min_gold_wr_pct: Some(20.0),
+            max_exec_errors: Some(0),
+            max_abstains: Some(0),
+            max_step_caps: Some(0),
+        };
+        let white_ok = dummy_stats("White", 32, 30); // 93.75%
+        let gold_ok = dummy_stats("Gold", 64, 16); // 25.0%
+        assert!(evaluate_gate(&gate, &white_ok, &gold_ok).is_ok());
+
+        let mut white_bad = dummy_stats("White", 32, 24); // 75.0%
+        white_bad.exec_errors = 1;
+        let mut gold_bad = dummy_stats("Gold", 64, 10); // 15.6%
+        gold_bad.abstentions = 2;
+        gold_bad.step_caps = 1;
+        let errs = evaluate_gate(&gate, &white_bad, &gold_bad).unwrap_err();
+        assert_eq!(errs.len(), 5);
+        assert!(errs[0].contains("White WR"));
+        assert!(errs[1].contains("Gold WR"));
+        assert!(errs[2].contains("exec_errors"));
+        assert!(errs[3].contains("abstains"));
+        assert!(errs[4].contains("step_caps"));
     }
 }

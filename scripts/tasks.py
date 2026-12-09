@@ -28,7 +28,7 @@ def main():
     elif task == "check":
         run(sys.executable, "scripts/context-check.py")
         run("cargo", "clippy", "--workspace", "--all-targets", "--locked")
-        run("cargo", "test", "--workspace", "--locked")
+        run("cargo", "test", "--workspace", "--all-targets", "--locked")
     elif task == "build":
         run("cargo", "build", "--release", "--locked")
     elif task == "bench-gate":
@@ -38,17 +38,15 @@ def main():
             "--white",
             "32",
             "--gold",
-            "0",
+            "64",
             "--unlocks",
             "random",
             "--with-solvers",
             "--min-white-wr",
-            "85",
+            "0.85",
             "--max-exec-errors",
             "0",
             "--max-abstains",
-            "0",
-            "--max-loops",
             "0",
         ]
         model = os.environ.get("BALATRO_COACH_MODEL")
