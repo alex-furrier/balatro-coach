@@ -20,7 +20,21 @@ use balatro_engine::game::Game;
 use balatro_engine::preview::{PlayPreview, Subset};
 use serde_json::Value;
 
-use crate::onnx_policy::{OnnxPolicy, MAX_TGT_STEPS, MOVE_WIDTH, PTR_WIDTH, TGT_HAND_CLASSES};
+use crate::onnx_policy::{
+    OnnxPolicy, PolicyOutputs, MAX_TGT_STEPS, MOVE_WIDTH, PTR_WIDTH, TGT_HAND_CLASSES,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdviseOptions {
+    /// Enable Phase 2 deterministic solvers (joker order, card order, `shortcut_clear` lethal).
+    pub use_solvers: bool,
+}
+
+impl Default for AdviseOptions {
+    fn default() -> Self {
+        Self { use_solvers: true }
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Recommendation {
@@ -295,10 +309,28 @@ fn find_deterministic_lethal_play(
 }
 
 pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) -> Result<AdviceResult, String> {
+    advise_with_options(policy, bundle, top_k, AdviseOptions::default())
+}
+
+pub fn advise_with_options(
+    policy: &mut OnnxPolicy,
+    bundle: &CoachObsBundle,
+    top_k: usize,
+    opts: AdviseOptions,
+) -> Result<AdviceResult, String> {
     let t0 = Instant::now();
     let out = policy.infer(&bundle.tensors)?;
     let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    decode_policy_outputs(&out, bundle, top_k, latency_ms, opts)
+}
 
+fn decode_policy_outputs(
+    out: &PolicyOutputs,
+    bundle: &CoachObsBundle,
+    top_k: usize,
+    latency_ms: f64,
+    opts: AdviseOptions,
+) -> Result<AdviceResult, String> {
     let type_mask = bundle.masks.effective_type_mask();
     if !type_mask.iter().any(|&v| v) {
         return Err("no legal actions in effective_type_mask".into());
@@ -314,38 +346,8 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
     let full_cons_use_mask = bundle.masks.full_consumable_use_mask();
     let full_shop_mask = bundle.masks.full_shop_mask();
 
-    // Phase 2: Precompute batched optimal-order PlayPreviews once for Playing phase.
-    let mut play_sub_indices: Vec<usize> = Vec::new();
-    let mut play_positions_list: Vec<Vec<usize>> = Vec::new();
-    let mut play_eng_subsets: Vec<Subset> = Vec::new();
-    let mut play_pv_buf: Vec<PlayPreview> = Vec::new();
-    if bundle.phase == CoachPhase::Playing && type_mask[ACTION_PLAY] {
-        for (sub_idx, &ok) in bundle.masks.play_mask.iter().enumerate() {
-            if !ok {
-                continue;
-            }
-            let sub = &table[sub_idx];
-            let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
-                .iter()
-                .map(|&s| perm.map(s as usize))
-                .collect();
-            positions.sort_unstable();
-            if let Some(esub) = Subset::from_positions(&positions) {
-                play_sub_indices.push(sub_idx);
-                play_positions_list.push(positions);
-                play_eng_subsets.push(esub);
-            }
-        }
-        if !play_eng_subsets.is_empty() {
-            bundle
-                .env
-                .game
-                .preview_subset_list_best_order(&play_eng_subsets, &mut play_pv_buf);
-        }
-    }
-
     // Phase 2: Deterministic joker order check (prune zero/negative-EV moves, surface EV-positive).
-    let joker_order_advice = if type_mask[ACTION_MOVE_JOKER] {
+    let joker_order_advice = if opts.use_solvers && type_mask[ACTION_MOVE_JOKER] {
         solve_joker_order(&bundle.env.game, bundle.phase, &full_joker_move_mask)
     } else {
         JokerOrderAdvice::Unchecked
@@ -354,49 +356,40 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
         .iter()
         .enumerate()
         .any(|(at, &ok)| ok && at != ACTION_MOVE_JOKER);
+    let prune_policy_move_joker = opts.use_solvers
+        && has_other_legal_action
+        && !matches!(joker_order_advice, JokerOrderAdvice::Unchecked);
 
-    let mut recs = Vec::new();
-    let mut lethal_candidates: Vec<(Vec<usize>, PlayPreview, f32)> = Vec::new();
+    let mut recs: Vec<Recommendation> = Vec::new();
+    let mut winning_action_type: Option<(usize, f32)> = None;
+    let mut play_sub_probs: Option<Vec<f32>> = None;
 
+    // Hierarchical decoding matching Forkei `policy.py:_heads_static`:
+    // Pick the winning action type via `argmax(type_probs)`, then rank sub-actions
+    // within each action type via `sp / max_sp` scaled by `tp`. Thus the top sub-action
+    // of every action type `at` has `prob = tp`, guaranteeing `recs[0]` is strictly
+    // `argmax(type) -> argmax(sub | type)` while keeping `recs` monotonically descending
+    // and preserving rich alternatives from both the winning and runner-up action types.
     for (at, &legal) in type_mask.iter().enumerate() {
         let tp = type_probs[at];
         if !legal || tp <= 0.0 || !tp.is_finite() {
             continue;
         }
+        if at == ACTION_MOVE_JOKER && prune_policy_move_joker {
+            continue;
+        }
+        let prev_len = recs.len();
         match at {
             ACTION_PLAY => {
                 let probs = masked_softmax(&out.play_logits, &bundle.masks.play_mask);
-                if !play_pv_buf.is_empty() && play_pv_buf.len() == play_sub_indices.len() {
-                    for ((&sub_idx, positions), &pv) in play_sub_indices
-                        .iter()
-                        .zip(play_positions_list.iter())
-                        .zip(play_pv_buf.iter())
-                    {
-                        let sp = probs[sub_idx];
-                        let p_total = tp * sp;
-                        lethal_candidates.push((positions.clone(), pv, p_total));
-                        if sp <= 0.0 {
-                            continue;
-                        }
-                        let (hand_name, expected_chips) = if pv.valid {
-                            (Some(pv.hand.name().to_string()), Some(pv.score))
-                        } else {
-                            (None, None)
-                        };
-                        recs.push(Recommendation {
-                            action_type: at,
-                            kind: action_kind(at).into(),
-                            prob: p_total,
-                            positions: positions.clone(),
-                            slot: None,
-                            move_to: None,
-                            targets: Vec::new(),
-                            hand_name,
-                            expected_chips,
-                        });
-                    }
-                } else {
-                    for (sub_idx, sp) in probs.into_iter().enumerate() {
+                let max_sp = probs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, &sp)| bundle.masks.play_mask[idx] && sp > 0.0)
+                    .map(|(_, &sp)| sp)
+                    .fold(0.0f32, f32::max);
+                if max_sp > 0.0 {
+                    for (sub_idx, &sp) in probs.iter().enumerate() {
                         if !bundle.masks.play_mask[sub_idx] || sp <= 0.0 {
                             continue;
                         }
@@ -406,59 +399,60 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
                             .map(|&s| perm.map(s as usize))
                             .collect();
                         positions.sort_unstable();
-                        let (hand_name, expected_chips) = eval::score_play(&bundle.env, &positions)
-                            .ok()
-                            .map_or((None, None), |pv| (Some(pv.hand_name.to_string()), Some(pv.score)));
+                        let hier_prob = (tp * (sp / max_sp)).min(tp);
                         recs.push(Recommendation {
                             action_type: at,
                             kind: action_kind(at).into(),
-                            prob: tp * sp,
+                            prob: hier_prob,
                             positions,
                             slot: None,
                             move_to: None,
                             targets: Vec::new(),
-                            hand_name,
-                            expected_chips,
+                            hand_name: None,
+                            expected_chips: None,
                         });
                     }
                 }
+                play_sub_probs = Some(probs);
             }
             ACTION_DISCARD => {
                 let mask = &bundle.masks.discard_mask;
-                let logits = &out.discard_logits;
-                for (sub_idx, sp) in masked_softmax(logits, mask).into_iter().enumerate() {
-                    if !mask[sub_idx] || sp <= 0.0 {
-                        continue;
+                let probs = masked_softmax(&out.discard_logits, mask);
+                let max_sp = probs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, &sp)| mask[idx] && sp > 0.0)
+                    .map(|(_, &sp)| sp)
+                    .fold(0.0f32, f32::max);
+                if max_sp > 0.0 {
+                    for (sub_idx, sp) in probs.into_iter().enumerate() {
+                        if !mask[sub_idx] || sp <= 0.0 {
+                            continue;
+                        }
+                        let sub = &table[sub_idx];
+                        let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
+                            .iter()
+                            .map(|&s| perm.map(s as usize))
+                            .collect();
+                        positions.sort_unstable();
+                        let hier_prob = (tp * (sp / max_sp)).min(tp);
+                        recs.push(Recommendation {
+                            action_type: at,
+                            kind: action_kind(at).into(),
+                            prob: hier_prob,
+                            positions,
+                            slot: None,
+                            move_to: None,
+                            targets: Vec::new(),
+                            hand_name: None,
+                            expected_chips: None,
+                        });
                     }
-                    let sub = &table[sub_idx];
-                    let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
-                        .iter()
-                        .map(|&s| perm.map(s as usize))
-                        .collect();
-                    positions.sort_unstable();
-                    recs.push(Recommendation {
-                        action_type: at,
-                        kind: action_kind(at).into(),
-                        prob: tp * sp,
-                        positions,
-                        slot: None,
-                        move_to: None,
-                        targets: Vec::new(),
-                        hand_name: None,
-                        expected_chips: None,
-                    });
                 }
             }
             ACTION_SELL_JOKER | ACTION_SELL_CONSUMABLE | ACTION_USE_CONSUMABLE
             | ACTION_BUY_SHOP | ACTION_BUY_AND_USE | ACTION_OPEN_PACK | ACTION_PICK_PACK
             | ACTION_MOVE_JOKER => {
-                if at == ACTION_MOVE_JOKER && has_other_legal_action {
-                    // Phase 2: Prune zero/negative-EV policy Move Joker proposals.
-                    // EV-positive moves are surfaced explicitly below via `solve_joker_order`.
-                    if !matches!(joker_order_advice, JokerOrderAdvice::Unchecked) {
-                        continue;
-                    }
-                }
                 let (head, mask): (usize, &[bool]) = match at {
                     ACTION_SELL_JOKER => (0, &full_joker_mask),
                     ACTION_SELL_CONSUMABLE => (1, &full_cons_sell_mask),
@@ -471,56 +465,77 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
                     _ => unreachable!(),
                 };
                 let row = &out.ptr_logits[head * PTR_WIDTH..head * PTR_WIDTH + mask.len()];
-                for (slot, sp) in masked_softmax(row, mask).into_iter().enumerate() {
-                    if !mask[slot] || sp <= 0.0 {
-                        continue;
+                let probs = masked_softmax(row, mask);
+                let max_sp = probs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(slot, &sp)| mask[slot] && sp > 0.0)
+                    .map(|(_, &sp)| sp)
+                    .fold(0.0f32, f32::max);
+                if max_sp > 0.0 {
+                    for (slot, sp) in probs.into_iter().enumerate() {
+                        if !mask[slot] || sp <= 0.0 {
+                            continue;
+                        }
+                        let move_to = if at == ACTION_MOVE_JOKER {
+                            best_move_to(&out.move_to_logits, slot, &full_joker_move_mask)
+                                .map(|(to, _)| to)
+                        } else {
+                            None
+                        };
+                        let targets = match at {
+                            ACTION_USE_CONSUMABLE => {
+                                let cons_key = bundle
+                                    .env
+                                    .game
+                                    .consumables
+                                    .get(slot)
+                                    .map(|c| c.key.as_str())
+                                    .unwrap_or("");
+                                let target_mask = target_card_mask(bundle, &full_card_mask, cons_key);
+                                decode_targets(
+                                    &out.tgt_cons_logits,
+                                    slot,
+                                    bundle.masks.full_use_target_bounds(slot),
+                                    &target_mask,
+                                    |h| perm.map(h),
+                                    cons_key == "c_death",
+                                )
+                            }
+                            ACTION_PICK_PACK => {
+                                let pack_key = bundle
+                                    .env
+                                    .game
+                                    .pack
+                                    .as_ref()
+                                    .and_then(|p| p.cards.get(slot))
+                                    .map(|it| it.card.center_key.as_str())
+                                    .unwrap_or("");
+                                let target_mask = target_card_mask(bundle, &full_card_mask, pack_key);
+                                decode_targets(
+                                    &out.tgt_pack_logits,
+                                    slot,
+                                    pack_target_bounds(bundle, slot),
+                                    &target_mask,
+                                    |h| perm.map(h),
+                                    pack_key == "c_death",
+                                )
+                            }
+                            _ => Vec::new(),
+                        };
+                        let hier_prob = (tp * (sp / max_sp)).min(tp);
+                        recs.push(Recommendation {
+                            action_type: at,
+                            kind: action_kind(at).into(),
+                            prob: hier_prob,
+                            positions: Vec::new(),
+                            slot: Some(slot),
+                            move_to,
+                            targets,
+                            hand_name: None,
+                            expected_chips: None,
+                        });
                     }
-                    let (move_to, extra) = if at == ACTION_MOVE_JOKER {
-                        best_move_to(&out.move_to_logits, slot, &full_joker_move_mask)
-                            .map_or((None, 1.0), |(to, mp)| (Some(to), mp))
-                    } else {
-                        (None, 1.0)
-                    };
-                    let targets = match at {
-                        ACTION_USE_CONSUMABLE => {
-                            let is_death = bundle
-                                .env
-                                .game
-                                .consumables
-                                .get(slot)
-                                .is_some_and(|c| c.key == "c_death");
-                            decode_targets(
-                                &out.tgt_cons_logits,
-                                slot,
-                                bundle.masks.full_use_target_bounds(slot),
-                                &full_card_mask,
-                                |h| perm.map(h),
-                                is_death,
-                            )
-                        }
-                        ACTION_PICK_PACK => {
-                            let is_death = bundle
-                                .env
-                                .game
-                                .pack
-                                .as_ref()
-                                .and_then(|p| p.cards.get(slot))
-                                .is_some_and(|it| it.card.center_key == "c_death");
-                            decode_targets(
-                                &out.tgt_pack_logits,
-                                slot,
-                                pack_target_bounds(bundle, slot),
-                                &full_card_mask,
-                                |h| perm.map(h),
-                                is_death,
-                            )
-                        }
-                        _ => Vec::new(),
-                    };
-                    recs.push(Recommendation {
-                        action_type: at, kind: action_kind(at).into(), prob: tp * sp * extra,
-                        positions: Vec::new(), slot: Some(slot), move_to, targets, hand_name: None, expected_chips: None,
-                    });
                 }
             }
             ACTION_REACH => {
@@ -543,76 +558,188 @@ pub fn advise(policy: &mut OnnxPolicy, bundle: &CoachObsBundle, top_k: usize) ->
             ACTION_SELECT_BLIND | ACTION_SKIP_BLIND | ACTION_REROLL_BOSS | ACTION_REROLL_SHOP
             | ACTION_SKIP_PACK | ACTION_CASH_OUT | ACTION_NEXT_ROUND => {
                 recs.push(Recommendation {
-                    action_type: at, kind: action_kind(at).into(), prob: tp,
-                    positions: Vec::new(), slot: None, move_to: None, targets: Vec::new(), hand_name: None, expected_chips: None,
+                    action_type: at,
+                    kind: action_kind(at).into(),
+                    prob: tp,
+                    positions: Vec::new(),
+                    slot: None,
+                    move_to: None,
+                    targets: Vec::new(),
+                    hand_name: None,
+                    expected_chips: None,
                 });
             }
             _ => {}
         }
-    }
 
-    // Phase 2: Surface genuinely EV-positive deterministic joker order move.
-    if let JokerOrderAdvice::Improve { from, to, gain_ratio } = joker_order_advice {
-        if gain_ratio >= 0.01 {
-            recs.push(Recommendation {
-                action_type: ACTION_MOVE_JOKER,
-                kind: action_kind(ACTION_MOVE_JOKER).into(),
-                prob: 0.995,
-                positions: Vec::new(),
-                slot: Some(from),
-                move_to: Some(to),
-                targets: Vec::new(),
-                hand_name: None,
-                expected_chips: None,
-            });
+        if recs.len() > prev_len
+            && winning_action_type.is_none_or(|(_, best_tp)| tp > best_tp)
+        {
+            winning_action_type = Some((at, tp));
         }
     }
 
-    // Phase 2: Deterministic `shortcut_clear` lethal override + "dump filler" tie-breaking.
-    if let Some((lethal_pos, lethal_pv)) =
-        find_deterministic_lethal_play(&bundle.env.game, &lethal_candidates)
-    {
-        let mut lethal_set = lethal_pos.clone();
-        lethal_set.sort_unstable();
-        recs.retain(|r| {
-            if r.action_type != ACTION_PLAY {
-                return true;
+    // Phase 2 solvers:
+    // 1. Surface genuinely EV-positive deterministic joker order move.
+    // 2. Deterministic `shortcut_clear` lethal override + "dump filler" tie-breaking,
+    //    STRICTLY scoped to when the policy's winning action type is `Play` or `Discard`
+    //    (NEVER preempting `Use Consumable`, `Move Joker`, etc.).
+    let mut solver_override: Option<Recommendation> = None;
+    if opts.use_solvers {
+        if let JokerOrderAdvice::Improve { from, to, gain_ratio } = joker_order_advice {
+            if gain_ratio >= 0.01 {
+                solver_override = Some(Recommendation {
+                    action_type: ACTION_MOVE_JOKER,
+                    kind: action_kind(ACTION_MOVE_JOKER).into(),
+                    prob: 1.0,
+                    positions: Vec::new(),
+                    slot: Some(from),
+                    move_to: Some(to),
+                    targets: Vec::new(),
+                    hand_name: None,
+                    expected_chips: None,
+                });
             }
-            let mut s = r.positions.clone();
-            s.sort_unstable();
-            s != lethal_set
-        });
-        recs.push(Recommendation {
-            action_type: ACTION_PLAY,
-            kind: action_kind(ACTION_PLAY).into(),
-            prob: 1.0,
-            positions: lethal_pos,
-            slot: None,
-            move_to: None,
-            targets: Vec::new(),
-            hand_name: Some(lethal_pv.hand.name().to_string()),
-            expected_chips: Some(lethal_pv.score),
-        });
+        }
+
+        if solver_override.is_none()
+            && bundle.phase == CoachPhase::Playing
+            && type_mask[ACTION_PLAY]
+            && matches!(
+                winning_action_type.map(|(at, _)| at),
+                Some(ACTION_PLAY | ACTION_DISCARD)
+            )
+        {
+            let mut play_sub_indices: Vec<usize> = Vec::new();
+            let mut play_positions_list: Vec<Vec<usize>> = Vec::new();
+            let mut play_eng_subsets: Vec<Subset> = Vec::new();
+            for (sub_idx, &ok) in bundle.masks.play_mask.iter().enumerate() {
+                if !ok {
+                    continue;
+                }
+                let sub = &table[sub_idx];
+                let mut positions: Vec<usize> = sub.idx[..sub.len as usize]
+                    .iter()
+                    .map(|&s| perm.map(s as usize))
+                    .collect();
+                positions.sort_unstable();
+                if let Some(esub) = Subset::from_positions(&positions) {
+                    play_sub_indices.push(sub_idx);
+                    play_positions_list.push(positions);
+                    play_eng_subsets.push(esub);
+                }
+            }
+            if !play_eng_subsets.is_empty() {
+                let mut play_pv_buf: Vec<PlayPreview> = Vec::new();
+                bundle
+                    .env
+                    .game
+                    .preview_subset_list_best_order(&play_eng_subsets, &mut play_pv_buf);
+                let tp_play = type_probs[ACTION_PLAY];
+                let lethal_candidates: Vec<(Vec<usize>, PlayPreview, f32)> = play_sub_indices
+                    .iter()
+                    .zip(play_positions_list.into_iter())
+                    .zip(play_pv_buf.into_iter())
+                    .map(|((&sub_idx, positions), pv)| {
+                        let sp = play_sub_probs
+                            .as_ref()
+                            .and_then(|p| p.get(sub_idx).copied())
+                            .unwrap_or(0.0);
+                        (positions, pv, tp_play * sp)
+                    })
+                    .collect();
+                if let Some((lethal_pos, lethal_pv)) =
+                    find_deterministic_lethal_play(&bundle.env.game, &lethal_candidates)
+                {
+                    let mut lethal_set = lethal_pos.clone();
+                    lethal_set.sort_unstable();
+                    recs.retain(|r| {
+                        if r.action_type != ACTION_PLAY {
+                            return true;
+                        }
+                        let mut s = r.positions.clone();
+                        s.sort_unstable();
+                        s != lethal_set
+                    });
+                    solver_override = Some(Recommendation {
+                        action_type: ACTION_PLAY,
+                        kind: action_kind(ACTION_PLAY).into(),
+                        prob: 1.0,
+                        positions: lethal_pos,
+                        slot: None,
+                        move_to: None,
+                        targets: Vec::new(),
+                        hand_name: Some(lethal_pv.hand.name().to_string()),
+                        expected_chips: Some(lethal_pv.score),
+                    });
+                }
+            }
+        }
     }
 
-    recs.sort_by(|a, b| b.prob.total_cmp(&a.prob));
+    recs.sort_by(|a, b| {
+        b.prob
+            .total_cmp(&a.prob)
+            .then_with(|| type_probs[b.action_type].total_cmp(&type_probs[a.action_type]))
+            .then_with(|| a.action_type.cmp(&b.action_type))
+    });
+    if let Some(ovr) = solver_override {
+        for r in &mut recs {
+            r.prob = r.prob.min(0.999);
+        }
+        recs.insert(0, ovr);
+    }
     recs.truncate(top_k);
 
-    // Phase 2: Apply exact `best_card_order` to returned `Play` recommendations so
-    // `positions` and `expected_chips` reflect optimal left-to-right card order.
+    // Populate `hand_name` / `expected_chips` for returned `Play` recommendations, and
+    // when Phase 2 solvers are enabled, apply exact `best_card_order`.
     for rec in &mut recs {
-        if rec.action_type == ACTION_PLAY && rec.positions.len() > 1 {
-            if let Some(bco) = bundle.env.game.best_card_order(&rec.positions) {
-                if bco.changed {
-                    rec.positions = bco.order.played;
+        if rec.action_type == ACTION_PLAY {
+            if opts.use_solvers && rec.positions.len() > 1 {
+                if let Some(bco) = bundle.env.game.best_card_order(&rec.positions) {
+                    if bco.changed {
+                        rec.positions = bco.order.played;
+                    }
+                    rec.hand_name = Some(bco.preview.hand.name().to_string());
+                    rec.expected_chips = Some(bco.preview.score);
+                    continue;
                 }
-                rec.hand_name = Some(bco.preview.hand.name().to_string());
-                rec.expected_chips = Some(bco.preview.score);
+            }
+            if rec.hand_name.is_none() {
+                if let Ok(pv) = eval::score_play(&bundle.env, &rec.positions) {
+                    rec.hand_name = Some(pv.hand_name.to_string());
+                    rec.expected_chips = Some(pv.score);
+                }
             }
         }
     }
 
-    Ok(AdviceResult { phase: phase_name(bundle.phase).into(), value: out.value, latency_ms, recommendations: recs })
+    Ok(AdviceResult {
+        phase: phase_name(bundle.phase).into(),
+        value: out.value,
+        latency_ms,
+        recommendations: recs,
+    })
+}
+
+fn target_card_mask(bundle: &CoachObsBundle, full_card_mask: &[bool], cons_key: &str) -> Vec<bool> {
+    let mut mask = full_card_mask.to_vec();
+    if cons_key == "c_aura" {
+        let perm = bundle.env.hand_perm();
+        let hand = &bundle.env.game.hand;
+        for (h, ok) in mask.iter_mut().enumerate() {
+            if !*ok {
+                continue;
+            }
+            let real = perm.map(h);
+            // Match Forkei policy.py L1437-1439 & obs-v5:
+            // Aura cannot target a face-up hand card that already has an edition.
+            if hand.get(real).is_some_and(|c| !c.face_down && c.edition.is_some()) {
+                *ok = false;
+            }
+        }
+    }
+    mask
 }
 
 fn masked_softmax(logits: &[f32], mask: &[bool]) -> Vec<f32> {
@@ -645,8 +772,13 @@ fn best_move_to(move_logits: &[f32], from: usize, joker_mask: &[bool]) -> Option
 }
 
 fn pack_target_bounds(bundle: &CoachObsBundle, slot: usize) -> [i32; 2] {
-    bundle.env.game.pack.as_ref().and_then(|p| p.cards.get(slot))
-        .and_then(|item| highlight_limits(&item.card.center_key))
+    let Some(item) = bundle.env.game.pack.as_ref().and_then(|p| p.cards.get(slot)) else {
+        return [0, 0];
+    };
+    if item.card.center_key == "c_aura" {
+        return [1, 1];
+    }
+    highlight_limits(&item.card.center_key)
         .map_or([0, 0], |(max_t, min_t)| [min_t as i32, max_t as i32])
 }
 
@@ -1025,6 +1157,312 @@ mod phase2_tests {
         assert!(
             lethal_pos.contains(&2) && lethal_pos.contains(&3),
             "must dump safe non-scoring filler cards (slots 2, 3), got {lethal_pos:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod step_a_tests {
+    use super::*;
+    use crate::onnx_policy::{
+        N_ACTION_TYPES, N_PTR_HEADS, N_SUBSETS, TGT_CONS_SLOTS, TGT_PACK_SLOTS,
+    };
+    use balatro_coach_obs::json_input::build_from_public_json;
+    use serde_json::json;
+
+    fn zero_policy_outputs() -> PolicyOutputs {
+        PolicyOutputs {
+            type_logits: vec![-100.0; N_ACTION_TYPES],
+            play_logits: vec![0.0; N_SUBSETS],
+            discard_logits: vec![0.0; N_SUBSETS],
+            ptr_logits: vec![0.0; N_PTR_HEADS * PTR_WIDTH],
+            move_to_logits: vec![0.0; MOVE_WIDTH * MOVE_WIDTH],
+            tgt_cons_logits: vec![0.0; TGT_CONS_SLOTS * MAX_TGT_STEPS * TGT_HAND_CLASSES],
+            tgt_pack_logits: vec![0.0; TGT_PACK_SLOTS * MAX_TGT_STEPS * TGT_HAND_CLASSES],
+            value: 0.5,
+        }
+    }
+
+    #[test]
+    fn hierarchical_buy_split_across_two_jokers_beats_next_round() {
+        let payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Shop",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind_states": ["Defeated", "Upcoming", "Upcoming"],
+            "money": 10.0,
+            "reroll_cost": 5.0,
+            "deck_count": 52,
+            "shop_cards": [
+                {"key": "j_joker", "cost": 2},
+                {"key": "j_greedy_joker", "cost": 5}
+            ],
+            "shop_vouchers": [],
+            "shop_boosters": [],
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let bundle = build_from_public_json(&payload).expect("build shop bundle");
+        let mut out = zero_policy_outputs();
+        // P(Buy) = 0.55, P(Next Round) = 0.30, P(Reroll) = 0.15
+        out.type_logits[ACTION_BUY_SHOP] = 0.55f32.ln();
+        out.type_logits[ACTION_NEXT_ROUND] = 0.30f32.ln();
+        out.type_logits[ACTION_REROLL_SHOP] = 0.15f32.ln();
+        // Buy split nearly evenly across slot 0 and slot 1 (0.275 each in flat tp*sp!)
+        // Under flat tp*sp, 0.275 < 0.30 so Next Round wrongly won; under hierarchical decoding,
+        // Buy (0.55) strictly beats Next Round (0.30).
+        out.ptr_logits[3 * PTR_WIDTH] = 0.01;
+        out.ptr_logits[3 * PTR_WIDTH + 1] = 0.0;
+
+        let res = decode_policy_outputs(
+            &out,
+            &bundle,
+            4,
+            0.1,
+            AdviseOptions { use_solvers: false },
+        )
+        .expect("decode");
+        assert_eq!(
+            res.recommendations[0].action_type, ACTION_BUY_SHOP,
+            "P(Buy)=0.55 split across 2 jokers must beat P(Next Round)=0.30"
+        );
+        assert_eq!(res.recommendations[0].slot, Some(0));
+        // Runner-up alternatives include both second Buy slot and Next Round, sorted descending.
+        assert!(res.recommendations.iter().any(|r| r.action_type == ACTION_NEXT_ROUND));
+        for w in res.recommendations.windows(2) {
+            assert!(w[0].prob >= w[1].prob - 1e-6);
+        }
+    }
+
+    #[test]
+    fn hierarchical_pick_pack_split_across_three_cards_beats_skip_pack() {
+        let payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Pack",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind_states": ["Defeated", "Upcoming", "Upcoming"],
+            "money": 6.0,
+            "deck_count": 52,
+            "pack_key": "p_buffoon_jumbo_1",
+            "pack_choices_left": 1,
+            "in_shop": true,
+            "pack_cards": [
+                {"key": "j_joker"},
+                {"key": "j_greedy_joker"},
+                {"key": "j_lusty_joker"}
+            ],
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let bundle = build_from_public_json(&payload).expect("build pack bundle");
+        let mut out = zero_policy_outputs();
+        // P(Pick Pack) = 0.65 split across 3 cards (~0.217 each) vs P(Skip Pack) = 0.35
+        out.type_logits[ACTION_PICK_PACK] = 0.65f32.ln();
+        out.type_logits[ACTION_SKIP_PACK] = 0.35f32.ln();
+        out.ptr_logits[6 * PTR_WIDTH] = 0.0;
+        out.ptr_logits[6 * PTR_WIDTH + 1] = 0.05;
+        out.ptr_logits[6 * PTR_WIDTH + 2] = 0.0;
+
+        let res = decode_policy_outputs(
+            &out,
+            &bundle,
+            4,
+            0.1,
+            AdviseOptions { use_solvers: false },
+        )
+        .expect("decode");
+        assert_eq!(
+            res.recommendations[0].action_type, ACTION_PICK_PACK,
+            "P(Pick Pack)=0.65 split across 3 cards must beat P(Skip Pack)=0.35"
+        );
+        assert_eq!(res.recommendations[0].slot, Some(1));
+        assert!(res.recommendations.iter().any(|r| r.action_type == ACTION_SKIP_PACK));
+        for w in res.recommendations.windows(2) {
+            assert!(w[0].prob >= w[1].prob - 1e-6);
+        }
+    }
+
+    #[test]
+    fn aura_pack_and_use_mask_out_editioned_hand_cards() {
+        // Spectral pack with c_aura; hand slot 0 already has Foil edition, slot 1 is editionless.
+        let pack_payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Pack",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind_states": ["Defeated", "Upcoming", "Upcoming"],
+            "money": 6.0,
+            "deck_count": 50,
+            "pack_key": "p_spectral_normal_1",
+            "pack_choices_left": 1,
+            "in_shop": true,
+            "pack_cards": [
+                {"key": "c_aura"},
+                {"key": "c_wraith"}
+            ],
+            "hand": [
+                {"visible": true, "rank": "Ace", "suit": "Spades", "edition": "e_foil"},
+                {"visible": true, "rank": "King", "suit": "Hearts"}
+            ],
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let bundle = build_from_public_json(&pack_payload).expect("build spectral pack bundle");
+        assert_eq!(
+            pack_target_bounds(&bundle, 0),
+            [1, 1],
+            "c_aura in pack must have target bounds [1, 1]"
+        );
+
+        let mut out = zero_policy_outputs();
+        out.type_logits[ACTION_PICK_PACK] = 10.0;
+        out.ptr_logits[6 * PTR_WIDTH] = 10.0; // slot 0 = c_aura
+        // Policy target logits strongly prefer hand slot 0 (Foil Ace), which is ILLEGAL for Aura.
+        out.tgt_pack_logits[0] = 20.0;
+        out.tgt_pack_logits[1] = 1.0;
+
+        let res = decode_policy_outputs(
+            &out,
+            &bundle,
+            3,
+            0.1,
+            AdviseOptions { use_solvers: false },
+        )
+        .expect("decode pack aura");
+        assert_eq!(res.recommendations[0].action_type, ACTION_PICK_PACK);
+        assert_eq!(res.recommendations[0].slot, Some(0));
+        assert_eq!(
+            res.recommendations[0].targets,
+            vec![1],
+            "c_aura must mask out editioned hand card 0 and pick editionless card 1"
+        );
+
+        // Also verify ACTION_USE_CONSUMABLE with c_aura held in consumables.
+        let use_payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Playing",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind": "bl_small",
+            "blind_states": ["Current", "Upcoming", "Upcoming"],
+            "chips": 0.0,
+            "requirement": 300.0,
+            "hands_left": 4,
+            "discards_left": 3,
+            "hands_played": 0,
+            "discards_used": 0,
+            "money": 10.0,
+            "hand_limit": 8,
+            "consumables": [{"key": "c_aura"}],
+            "cards": [
+                {"visible": true, "rank": "Ace", "suit": "Spades", "edition": "e_holo"},
+                {"visible": true, "rank": "King", "suit": "Hearts"}
+            ],
+            "discarded": [],
+            "deck_cards": [],
+            "deck_count": 0,
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let use_bundle = build_from_public_json(&use_payload).expect("build use aura bundle");
+        let mut use_out = zero_policy_outputs();
+        use_out.type_logits[ACTION_USE_CONSUMABLE] = 10.0;
+        use_out.ptr_logits[2 * PTR_WIDTH] = 10.0;
+        use_out.tgt_cons_logits[0] = 20.0; // Holo Ace (illegal)
+        use_out.tgt_cons_logits[1] = 1.0; // Editionless King (legal)
+
+        let use_res = decode_policy_outputs(
+            &use_out,
+            &use_bundle,
+            3,
+            0.1,
+            AdviseOptions { use_solvers: true },
+        )
+        .expect("decode use aura");
+        assert_eq!(use_res.recommendations[0].action_type, ACTION_USE_CONSUMABLE);
+        assert_eq!(use_res.recommendations[0].targets, vec![1]);
+    }
+
+    #[test]
+    fn shortcut_clear_does_not_preempt_use_consumable_but_applies_to_play() {
+        // Pair of Aces easily clears 50-chip blind, AND player holds c_hermit ($10 -> +$10).
+        let payload = json!({
+            "schema": "public-state/v4",
+            "phase": "Playing",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "deck": "b_red",
+            "blind": "bl_small",
+            "blind_states": ["Current", "Upcoming", "Upcoming"],
+            "chips": 0.0,
+            "requirement": 50.0,
+            "hands_left": 4,
+            "discards_left": 3,
+            "hands_played": 0,
+            "discards_used": 0,
+            "money": 10.0,
+            "hand_limit": 8,
+            "consumables": [{"key": "c_hermit"}],
+            "cards": [
+                {"visible": true, "rank": "Ace", "suit": "Spades"},
+                {"visible": true, "rank": "Ace", "suit": "Hearts"},
+                {"visible": true, "rank": "2", "suit": "Clubs"},
+                {"visible": true, "rank": "3", "suit": "Diamonds"},
+                {"visible": true, "rank": "4", "suit": "Spades", "enhancement": "m_gold"}
+            ],
+            "discarded": [],
+            "deck_cards": [],
+            "deck_count": 0,
+            "opening": { "boss": "bl_hook", "small_tag": "tag_uncommon", "big_tag": "tag_rare" }
+        });
+        let bundle = build_from_public_json(&payload).expect("build bundle");
+
+        // Case 1: Policy's winning action type is Use Consumable (c_hermit).
+        // shortcut_clear MUST NOT preempt it!
+        let mut out_cons = zero_policy_outputs();
+        out_cons.type_logits[ACTION_USE_CONSUMABLE] = 2.0;
+        out_cons.type_logits[ACTION_PLAY] = 0.0;
+        out_cons.ptr_logits[2 * PTR_WIDTH] = 5.0;
+
+        let res_cons = decode_policy_outputs(
+            &out_cons,
+            &bundle,
+            3,
+            0.1,
+            AdviseOptions { use_solvers: true },
+        )
+        .expect("decode cons");
+        assert_eq!(
+            res_cons.recommendations[0].action_type, ACTION_USE_CONSUMABLE,
+            "shortcut_clear must NEVER preempt Use Consumable (Hermit/Temperance/Death)"
+        );
+
+        // Case 2: Policy's winning action type is Play (or Discard).
+        // shortcut_clear SHOULD fire and pick the lethal dump-filler play holding Gold card (slot 4).
+        let mut out_play = zero_policy_outputs();
+        out_play.type_logits[ACTION_PLAY] = 2.0;
+        out_play.type_logits[ACTION_USE_CONSUMABLE] = 0.0;
+
+        let res_play = decode_policy_outputs(
+            &out_play,
+            &bundle,
+            3,
+            0.1,
+            AdviseOptions { use_solvers: true },
+        )
+        .expect("decode play");
+        assert_eq!(res_play.recommendations[0].action_type, ACTION_PLAY);
+        assert!(
+            !res_play.recommendations[0].positions.contains(&4),
+            "shortcut_clear must hold Gold Card (slot 4), got {:?}",
+            res_play.recommendations[0].positions
         );
     }
 }

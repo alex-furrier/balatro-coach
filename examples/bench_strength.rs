@@ -9,8 +9,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use balatro_coach::advisor::{advise, JokerMoveTracker, Recommendation};
+use balatro_coach::advisor::{advise_with_options, AdviseOptions, JokerMoveTracker, Recommendation};
 use balatro_coach::onnx_policy::OnnxPolicy;
+use balatro_coach_obs::catalog;
+use balatro_coach_obs::core::{select_unlock_groups, UnlockMode};
 use balatro_coach_obs::json_input::build_from_public_json_with_joker_moves;
 use balatro_coach_obs::tensors::{
     ACTION_BUY_AND_USE, ACTION_BUY_SHOP, ACTION_CASH_OUT, ACTION_DISCARD, ACTION_MOVE_JOKER,
@@ -332,8 +334,12 @@ fn game_to_public_v4_json(g: &Game) -> Value {
         opening.insert("orbital_small".into(), json!(hand_type_name(g.orbital_choices[0])));
         opening.insert("orbital_big".into(), json!(hand_type_name(g.orbital_choices[1])));
     }
-    opening.insert("unlocked".into(), json!([]));
-    opening.insert("discovered".into(), json!([]));
+    let mut unlocked: Vec<String> = g.item_ctx.unlocked_extra.iter().cloned().collect();
+    unlocked.sort();
+    let mut discovered: Vec<String> = g.item_ctx.discovered.iter().cloned().collect();
+    discovered.sort();
+    opening.insert("unlocked".into(), json!(unlocked));
+    opening.insert("discovered".into(), json!(discovered));
 
     let mut p = Map::new();
     p.insert("schema".into(), json!("public-state/v4"));
@@ -677,12 +683,45 @@ struct SuiteStats {
     move_joker_actions: usize,
 }
 
+fn unlock_sets_for_seed(seed: &str, mode: UnlockMode) -> (HashSet<String>, HashSet<String>) {
+    let keys = catalog::unlockable_joker_keys();
+    let vkeys = catalog::unlockable_voucher_keys();
+    let tcenters = catalog::discoverable_tag_centers();
+    let mut groups = select_unlock_groups(seed, mode, 0.25, 0.25, &[keys.len(), vkeys.len(), tcenters.len()]);
+    let tag_bits = groups.pop().unwrap();
+    let voucher_bits = groups.pop().unwrap();
+    let joker_bits = groups.pop().unwrap();
+    let mut unlocked_extra: HashSet<String> = keys
+        .iter()
+        .zip(joker_bits.iter())
+        .filter(|(_, &b)| b)
+        .map(|(&k, _)| k.to_string())
+        .collect();
+    unlocked_extra.extend(
+        vkeys
+            .iter()
+            .zip(voucher_bits.iter())
+            .filter(|(_, &b)| b)
+            .map(|(&k, _)| k.to_string()),
+    );
+    let discovered: HashSet<String> = tcenters
+        .iter()
+        .zip(tag_bits.iter())
+        .filter(|(_, &b)| b)
+        .map(|(&k, _)| k.to_string())
+        .collect();
+    (unlocked_extra, discovered)
+}
+
 fn run_suite(
     policy: &mut OnnxPolicy,
     name: &'static str,
     stake: u8,
     seeds: std::ops::Range<u32>,
+    unlock_mode: UnlockMode,
+    opts: AdviseOptions,
 ) -> SuiteStats {
+    let total_games = seeds.len();
     let mut stats = SuiteStats {
         name,
         games: 0,
@@ -699,11 +738,12 @@ fn run_suite(
     for seed_num in seeds {
         stats.games += 1;
         let seed = format!("{seed_num}");
+        let (unlocked_extra, discovered) = unlock_sets_for_seed(&seed, unlock_mode);
         let mut game = Game::new_run_profile_deck(
             &seed,
             None,
-            HashSet::new(),
-            HashSet::new(),
+            unlocked_extra,
+            discovered,
             stake,
             0, // Red Deck
             None,
@@ -739,7 +779,7 @@ fn run_suite(
                     break;
                 }
             };
-            let advice = match advise(policy, &bundle, 3) {
+            let advice = match advise_with_options(policy, &bundle, 3, opts) {
                 Ok(a) => a,
                 Err(e) => {
                     stats.abstentions += 1;
@@ -789,11 +829,12 @@ fn run_suite(
             stats.wins += 1;
         }
         stats.ante_sum += game.ante.max(1) as usize;
-        if stats.games % 8 == 0 {
+        if stats.games % 16 == 0 || stats.games == total_games {
             eprintln!(
-                "  [{name}] {}/32 done: wins={} mean_ante={:.2} decs={} move_joker={} loop_caps={} errs={}",
+                "  [{name}] {}/{total_games} done: wins={} ({:.1}%) mean_ante={:.2} decs={} move_joker={} loop_caps={} errs={}",
                 stats.games,
                 stats.wins,
+                100.0 * (stats.wins as f64) / (stats.games.max(1) as f64),
                 stats.ante_sum as f64 / stats.games as f64,
                 stats.decisions,
                 stats.move_joker_actions,
@@ -807,24 +848,66 @@ fn run_suite(
 }
 
 fn main() {
-    let model_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_PATH));
+    let mut model_path = PathBuf::from(DEFAULT_MODEL_PATH);
+    let mut n_white: u32 = 32;
+    let mut n_gold: u32 = 32;
+    let mut unlock_mode = UnlockMode::Random;
+    let mut use_solvers = true;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model" => {
+                model_path = PathBuf::from(args.next().expect("--model requires a path"));
+            }
+            "--white" => {
+                n_white = args.next().expect("--white requires a number").parse().expect("valid u32");
+            }
+            "--gold" => {
+                n_gold = args.next().expect("--gold requires a number").parse().expect("valid u32");
+            }
+            "--unlocks" => {
+                let val = args.next().expect("--unlocks requires fresh|random|full");
+                unlock_mode = match val.as_str() {
+                    "fresh" => UnlockMode::Fresh,
+                    "random" => UnlockMode::Random,
+                    "full" => UnlockMode::Full,
+                    other => panic!("unknown --unlocks mode '{other}' (expected fresh|random|full)"),
+                };
+            }
+            "--pure-policy" => use_solvers = false,
+            "--with-solvers" => use_solvers = true,
+            other if !other.starts_with("--") => {
+                model_path = PathBuf::from(other);
+            }
+            other => panic!("unknown argument: {other}"),
+        }
+    }
+
+    let mode_label = if use_solvers { "with-solvers" } else { "pure-policy" };
+    let unlock_label = match unlock_mode {
+        UnlockMode::Fresh => "fresh",
+        UnlockMode::Random => "random",
+        UnlockMode::Full => "full",
+    };
+    let opts = AdviseOptions { use_solvers };
 
     let mut policy = OnnxPolicy::load(&model_path).expect("load ONNX model");
     let t_all = Instant::now();
 
-    let white = run_suite(&mut policy, "White", 1, 1000..1032);
-    let gold = run_suite(&mut policy, "Gold", 8, 2000..2032);
+    let white = run_suite(&mut policy, "White", 1, 1000..1000 + n_white, unlock_mode, opts);
+    let gold = run_suite(&mut policy, "Gold", 8, 2000..2000 + n_gold, unlock_mode, opts);
 
-    println!("=== Paired Fixed-Seed Benchmark ({:.1}s) ===", t_all.elapsed().as_secs_f64());
+    println!(
+        "=== Paired Fixed-Seed Benchmark [{mode_label}, unlocks={unlock_label}] ({:.1}s) ===",
+        t_all.elapsed().as_secs_f64()
+    );
     for s in [&white, &gold] {
         let wr = 100.0 * (s.wins as f64) / (s.games.max(1) as f64);
         let mean_ante = (s.ante_sum as f64) / (s.games.max(1) as f64);
         let mean_ms = s.decision_ms_sum / (s.decisions.max(1) as f64);
         println!(
-            "{:<5} | WR: {:2}/{} ({:5.1}%) | mean ante: {:.2} | mean ms/dec: {:.2} | decs: {} | move_joker: {} | abstains: {} | exec_errs: {} | step_caps: {}",
+            "{:<5} | WR: {:3}/{} ({:5.1}%) | mean ante: {:.2} | mean ms/dec: {:.2} | decs: {} | move_joker: {} | abstains: {} | exec_errs: {} | step_caps: {}",
             s.name,
             s.wins,
             s.games,
