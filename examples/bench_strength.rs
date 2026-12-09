@@ -6,7 +6,10 @@
 //! - 32 Gold Stake seeds  (Red Deck, seeds 2000..2032)
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use balatro_coach::advisor::{advise_with_options, AdviseOptions, JokerMoveTracker, Recommendation};
@@ -670,6 +673,20 @@ fn execute_rec(g: &mut Game, rec: &Recommendation) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct SeedResult {
+    seed: u32,
+    won: bool,
+    ante: u32,
+    decisions: usize,
+    decision_ms: f64,
+    abstentions: usize,
+    exec_errors: usize,
+    step_caps: usize,
+    move_joker_actions: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 struct SuiteStats {
     name: &'static str,
     games: usize,
@@ -681,6 +698,114 @@ struct SuiteStats {
     exec_errors: usize,
     step_caps: usize,
     move_joker_actions: usize,
+    seeds: Vec<SeedResult>,
+}
+
+fn run_single_seed(
+    policy: &mut OnnxPolicy,
+    name: &'static str,
+    stake: u8,
+    seed_num: u32,
+    unlock_mode: UnlockMode,
+    opts: AdviseOptions,
+) -> SeedResult {
+    let seed = format!("{seed_num}");
+    let (unlocked_extra, discovered) = unlock_sets_for_seed(&seed, unlock_mode);
+    let mut game = Game::new_run_profile_deck(
+        &seed,
+        None,
+        unlocked_extra,
+        discovered,
+        stake,
+        0, // Red Deck
+        None,
+    );
+    game.psychic_steer = false;
+
+    let mut res = SeedResult {
+        seed: seed_num,
+        won: false,
+        ante: 1,
+        decisions: 0,
+        decision_ms: 0.0,
+        abstentions: 0,
+        exec_errors: 0,
+        step_caps: 0,
+        move_joker_actions: 0,
+    };
+
+    let mut capped = true;
+    let mut consec_move_joker = 0usize;
+    let mut tracker = JokerMoveTracker::default();
+    for _step in 0..MAX_STEPS_PER_GAME {
+        if game.won || game.state == State::GameOver {
+            capped = false;
+            break;
+        }
+        if game.state == State::RoundEval {
+            game.cash_out();
+            tracker.reset();
+            consec_move_joker = 0;
+            continue;
+        }
+
+        let payload = game_to_public_v4_json(&game);
+        let t0 = Instant::now();
+        let joker_moves = tracker.observe(&payload);
+        let bundle = match build_from_public_json_with_joker_moves(&payload, joker_moves) {
+            Ok(b) => b,
+            Err(e) => {
+                res.abstentions += 1;
+                eprintln!("[{name} seed={seed}] build_from_public_json err: {e}");
+                capped = false;
+                break;
+            }
+        };
+        let advice = match advise_with_options(policy, &bundle, 3, opts) {
+            Ok(a) => a,
+            Err(e) => {
+                res.abstentions += 1;
+                eprintln!("[{name} seed={seed}] advise err: {e}");
+                capped = false;
+                break;
+            }
+        };
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        res.decisions += 1;
+        res.decision_ms += dt_ms;
+
+        let Some(rec) = advice.recommendations.first() else {
+            res.abstentions += 1;
+            capped = false;
+            break;
+        };
+        if rec.action_type == ACTION_MOVE_JOKER {
+            res.move_joker_actions += 1;
+            consec_move_joker += 1;
+            if consec_move_joker >= 8 {
+                // Guaranteed deterministic Move Joker infinite loop (move_budget is 3).
+                break;
+            }
+        } else {
+            consec_move_joker = 0;
+        }
+        if let Err(e) = execute_rec(&mut game, rec) {
+            res.exec_errors += 1;
+            eprintln!(
+                "[{name} seed={seed} ante={} state={:?}] exec err: {e}",
+                game.ante, game.state
+            );
+            capped = false;
+            break;
+        }
+    }
+
+    if capped && !game.won && game.state != State::GameOver {
+        res.step_caps += 1;
+    }
+    res.won = game.won;
+    res.ante = game.ante.max(1) as u32;
+    res
 }
 
 fn unlock_sets_for_seed(seed: &str, mode: UnlockMode) -> (HashSet<String>, HashSet<String>) {
@@ -714,14 +839,15 @@ fn unlock_sets_for_seed(seed: &str, mode: UnlockMode) -> (HashSet<String>, HashS
 }
 
 fn run_suite(
-    policy: &mut OnnxPolicy,
+    policies: &mut [OnnxPolicy],
     name: &'static str,
     stake: u8,
     seeds: std::ops::Range<u32>,
     unlock_mode: UnlockMode,
     opts: AdviseOptions,
 ) -> SuiteStats {
-    let total_games = seeds.len();
+    let seed_list: Vec<u32> = seeds.collect();
+    let total_games = seed_list.len();
     let mut stats = SuiteStats {
         name,
         games: 0,
@@ -733,117 +859,109 @@ fn run_suite(
         exec_errors: 0,
         step_caps: 0,
         move_joker_actions: 0,
+        seeds: Vec::with_capacity(total_games),
     };
-
-    for seed_num in seeds {
-        stats.games += 1;
-        let seed = format!("{seed_num}");
-        let (unlocked_extra, discovered) = unlock_sets_for_seed(&seed, unlock_mode);
-        let mut game = Game::new_run_profile_deck(
-            &seed,
-            None,
-            unlocked_extra,
-            discovered,
-            stake,
-            0, // Red Deck
-            None,
-        );
-        game.psychic_steer = false;
-
-        let mut capped = true;
-        let mut consec_move_joker = 0usize;
-        let mut tracker = JokerMoveTracker::default();
-        for _step in 0..MAX_STEPS_PER_GAME {
-            if game.won || game.state == State::GameOver {
-                capped = false;
-                break;
-            }
-            if game.state == State::RoundEval {
-                game.cash_out();
-                tracker.reset();
-                consec_move_joker = 0;
-                continue;
-            }
-
-            let payload = game_to_public_v4_json(&game);
-            let t0 = Instant::now();
-            let joker_moves = tracker.observe(&payload);
-            let bundle = match build_from_public_json_with_joker_moves(&payload, joker_moves) {
-                Ok(b) => b,
-                Err(e) => {
-                    stats.abstentions += 1;
-                    if stats.abstentions <= 5 {
-                        eprintln!("[{name} seed={seed}] build_from_public_json err: {e}");
-                    }
-                    capped = false;
-                    break;
-                }
-            };
-            let advice = match advise_with_options(policy, &bundle, 3, opts) {
-                Ok(a) => a,
-                Err(e) => {
-                    stats.abstentions += 1;
-                    if stats.abstentions <= 5 {
-                        eprintln!("[{name} seed={seed}] advise err: {e}");
-                    }
-                    capped = false;
-                    break;
-                }
-            };
-            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            stats.decisions += 1;
-            stats.decision_ms_sum += dt_ms;
-
-            let Some(rec) = advice.recommendations.first() else {
-                stats.abstentions += 1;
-                capped = false;
-                break;
-            };
-            if rec.action_type == ACTION_MOVE_JOKER {
-                stats.move_joker_actions += 1;
-                consec_move_joker += 1;
-                if consec_move_joker >= 8 {
-                    // Guaranteed deterministic Move Joker infinite loop (move_budget is 3).
-                    break;
-                }
-            } else {
-                consec_move_joker = 0;
-            }
-            if let Err(e) = execute_rec(&mut game, rec) {
-                stats.exec_errors += 1;
-                if stats.exec_errors <= 5 {
-                    eprintln!(
-                        "[{name} seed={seed} ante={} state={:?}] exec err: {e}",
-                        game.ante, game.state
-                    );
-                }
-                capped = false;
-                break;
-            }
-        }
-
-        if capped && !game.won && game.state != State::GameOver {
-            stats.step_caps += 1;
-        }
-        if game.won {
-            stats.wins += 1;
-        }
-        stats.ante_sum += game.ante.max(1) as usize;
-        if stats.games % 16 == 0 || stats.games == total_games {
-            eprintln!(
-                "  [{name}] {}/{total_games} done: wins={} ({:.1}%) mean_ante={:.2} decs={} move_joker={} loop_caps={} errs={}",
-                stats.games,
-                stats.wins,
-                100.0 * (stats.wins as f64) / (stats.games.max(1) as f64),
-                stats.ante_sum as f64 / stats.games as f64,
-                stats.decisions,
-                stats.move_joker_actions,
-                stats.step_caps,
-                stats.exec_errors + stats.abstentions,
-            );
-        }
+    if total_games == 0 {
+        return stats;
     }
 
+    let n_workers = policies.len().clamp(1, total_games);
+    let next_idx = AtomicUsize::new(0);
+    let progress = Mutex::new((0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize));
+    let mut results: Vec<SeedResult> = Vec::with_capacity(total_games);
+
+    if n_workers == 1 {
+        for &seed_num in &seed_list {
+            let r = run_single_seed(&mut policies[0], name, stake, seed_num, unlock_mode, opts);
+            let mut p = progress.lock().unwrap();
+            p.0 += 1;
+            if r.won {
+                p.1 += 1;
+            }
+            p.2 += r.ante as usize;
+            p.3 += r.decisions;
+            p.4 += r.move_joker_actions;
+            p.5 += r.step_caps;
+            p.6 += r.exec_errors + r.abstentions;
+            if p.0 % 16 == 0 || p.0 == total_games {
+                eprintln!(
+                    "  [{name}] {}/{total_games} done: wins={} ({:.1}%) mean_ante={:.2} decs={} move_joker={} loop_caps={} errs={}",
+                    p.0,
+                    p.1,
+                    100.0 * (p.1 as f64) / (p.0.max(1) as f64),
+                    p.2 as f64 / p.0 as f64,
+                    p.3,
+                    p.4,
+                    p.5,
+                    p.6,
+                );
+            }
+            results.push(r);
+        }
+    } else {
+        let collected = Mutex::new(Vec::<SeedResult>::with_capacity(total_games));
+        std::thread::scope(|s| {
+            for policy in policies.iter_mut().take(n_workers) {
+                let next_idx = &next_idx;
+                let seed_list = &seed_list;
+                let progress = &progress;
+                let collected = &collected;
+                s.spawn(move || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_games {
+                            break;
+                        }
+                        let seed_num = seed_list[idx];
+                        let r = run_single_seed(policy, name, stake, seed_num, unlock_mode, opts);
+                        {
+                            let mut p = progress.lock().unwrap();
+                            p.0 += 1;
+                            if r.won {
+                                p.1 += 1;
+                            }
+                            p.2 += r.ante as usize;
+                            p.3 += r.decisions;
+                            p.4 += r.move_joker_actions;
+                            p.5 += r.step_caps;
+                            p.6 += r.exec_errors + r.abstentions;
+                            if p.0 % 32 == 0 || p.0 == total_games {
+                                eprintln!(
+                                    "  [{name}] {}/{total_games} done: wins={} ({:.1}%) mean_ante={:.2} decs={} move_joker={} loop_caps={} errs={}",
+                                    p.0,
+                                    p.1,
+                                    100.0 * (p.1 as f64) / (p.0.max(1) as f64),
+                                    p.2 as f64 / p.0 as f64,
+                                    p.3,
+                                    p.4,
+                                    p.5,
+                                    p.6,
+                                );
+                            }
+                        }
+                        collected.lock().unwrap().push(r);
+                    }
+                });
+            }
+        });
+        results = collected.into_inner().unwrap();
+        results.sort_by_key(|r| r.seed);
+    }
+
+    for r in &results {
+        stats.games += 1;
+        if r.won {
+            stats.wins += 1;
+        }
+        stats.ante_sum += r.ante as usize;
+        stats.decisions += r.decisions;
+        stats.decision_ms_sum += r.decision_ms;
+        stats.abstentions += r.abstentions;
+        stats.exec_errors += r.exec_errors;
+        stats.step_caps += r.step_caps;
+        stats.move_joker_actions += r.move_joker_actions;
+    }
+    stats.seeds = results;
     stats
 }
 
@@ -873,10 +991,57 @@ struct CliArgs {
     model_path: PathBuf,
     n_white: u32,
     n_gold: u32,
+    seed_offset: u32,
+    workers: usize,
+    out_json: Option<PathBuf>,
     unlock_mode: UnlockMode,
     use_solvers: bool,
     use_search: bool,
+    use_search_two_hand: bool,
+    use_search_tactician: bool,
+    use_search_shop_rerank: bool,
     gate: GateThresholds,
+}
+
+impl CliArgs {
+    fn advise_options(&self) -> AdviseOptions {
+        AdviseOptions {
+            use_solvers: self.use_solvers,
+            use_search: self.use_search,
+            use_search_two_hand: self.use_search_two_hand,
+            use_search_tactician: self.use_search_tactician,
+            use_search_shop_rerank: self.use_search_shop_rerank,
+        }
+    }
+
+    fn mode_label(&self) -> String {
+        let base = if self.use_solvers {
+            "with-solvers"
+        } else {
+            "pure-policy"
+        };
+        let opts = self.advise_options();
+        let s3a = opts.search_two_hand_enabled();
+        let s3b = opts.search_tactician_enabled();
+        let s3c = opts.search_shop_rerank_enabled();
+        match (s3a, s3b, s3c) {
+            (false, false, false) => base.to_string(),
+            (true, true, true) => format!("{base}+search"),
+            _ => {
+                let mut parts = Vec::new();
+                if s3a {
+                    parts.push("3a");
+                }
+                if s3b {
+                    parts.push("3b");
+                }
+                if s3c {
+                    parts.push("3c");
+                }
+                format!("{base}+{}", parts.join("+"))
+            }
+        }
+    }
 }
 
 /// Parse a win-rate threshold as either a fraction (`0.0..=1.0`, e.g. `0.85` -> `85.0%`)
@@ -898,13 +1063,20 @@ fn parse_wr_threshold(raw: &str) -> Result<f64, String> {
 }
 
 fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
+    let defaults = AdviseOptions::default();
     let mut cfg = CliArgs {
         model_path: PathBuf::from(DEFAULT_MODEL_PATH),
         n_white: 32,
         n_gold: 32,
+        seed_offset: 0,
+        workers: 1,
+        out_json: None,
         unlock_mode: UnlockMode::Random,
-        use_solvers: true,
-        use_search: AdviseOptions::default().use_search,
+        use_solvers: defaults.use_solvers,
+        use_search: defaults.use_search,
+        use_search_two_hand: defaults.use_search_two_hand,
+        use_search_tactician: defaults.use_search_tactician,
+        use_search_shop_rerank: defaults.use_search_shop_rerank,
         gate: GateThresholds::default(),
     };
 
@@ -929,6 +1101,28 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                     .parse()
                     .map_err(|e| format!("invalid --gold: {e}"))?;
             }
+            "--seed-offset" => {
+                cfg.seed_offset = args
+                    .next()
+                    .ok_or("--seed-offset requires a number")?
+                    .parse()
+                    .map_err(|e| format!("invalid --seed-offset: {e}"))?;
+            }
+            "--workers" => {
+                let raw = args.next().ok_or("--workers requires a number")?;
+                let w: usize = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --workers '{raw}': {e}"))?;
+                if w == 0 || w > 16 {
+                    return Err(format!("--workers '{raw}' out of range (expected 1..=16)"));
+                }
+                cfg.workers = w;
+            }
+            "--out-json" => {
+                cfg.out_json = Some(PathBuf::from(
+                    args.next().ok_or("--out-json requires a path")?,
+                ));
+            }
             "--unlocks" => {
                 let val = args.next().ok_or("--unlocks requires fresh|random|full")?;
                 cfg.unlock_mode = match val.as_str() {
@@ -945,10 +1139,21 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             "--pure-policy" => {
                 cfg.use_solvers = false;
                 cfg.use_search = false;
+                cfg.use_search_two_hand = false;
+                cfg.use_search_tactician = false;
+                cfg.use_search_shop_rerank = false;
             }
             "--with-solvers" => cfg.use_solvers = true,
             "--with-search" => cfg.use_search = true,
-            "--no-search" => cfg.use_search = false,
+            "--no-search" => {
+                cfg.use_search = false;
+                cfg.use_search_two_hand = false;
+                cfg.use_search_tactician = false;
+                cfg.use_search_shop_rerank = false;
+            }
+            "--search-3a" => cfg.use_search_two_hand = true,
+            "--search-3b" => cfg.use_search_tactician = true,
+            "--search-3c" => cfg.use_search_shop_rerank = true,
             "--min-white-wr" => {
                 let raw = args.next().ok_or("--min-white-wr requires a value")?;
                 cfg.gate.min_white_wr_pct = Some(parse_wr_threshold(&raw)?);
@@ -1038,6 +1243,37 @@ fn evaluate_gate(
     }
 }
 
+fn write_json_report(
+    path: &Path,
+    mode_label: &str,
+    unlock_label: &str,
+    seed_offset: u32,
+    workers: usize,
+    wall_secs: f64,
+    white: &SuiteStats,
+    gold: &SuiteStats,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+    }
+    let payload = json!({
+        "mode": mode_label,
+        "unlocks": unlock_label,
+        "seed_offset": seed_offset,
+        "workers": workers,
+        "wall_secs": wall_secs,
+        "white": white,
+        "gold": gold,
+    });
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("failed to serialize benchmark JSON: {e}"))?;
+    fs::write(path, text)
+        .map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
 fn main() {
     let cfg = match parse_cli_args(std::env::args().skip(1)) {
         Ok(c) => c,
@@ -1047,45 +1283,46 @@ fn main() {
         }
     };
 
-    let mode_label = match (cfg.use_solvers, cfg.use_search) {
-        (false, false) => "pure-policy",
-        (true, false) => "with-solvers",
-        (true, true) => "with-solvers+search",
-        (false, true) => "pure-policy+search",
-    };
+    let mode_label = cfg.mode_label();
     let unlock_label = match cfg.unlock_mode {
         UnlockMode::Fresh => "fresh",
         UnlockMode::Random => "random",
         UnlockMode::Full => "full",
     };
-    let opts = AdviseOptions {
-        use_solvers: cfg.use_solvers,
-        use_search: cfg.use_search,
-    };
+    let opts = cfg.advise_options();
 
-    let mut policy = OnnxPolicy::load(&cfg.model_path).expect("load ONNX model");
+    let max_suite_games = cfg.n_white.max(cfg.n_gold) as usize;
+    let n_policies = cfg.workers.min(max_suite_games.max(1));
+    let mut policies: Vec<OnnxPolicy> = (0..n_policies)
+        .map(|_| OnnxPolicy::load(&cfg.model_path).expect("load ONNX model"))
+        .collect();
     let t_all = Instant::now();
 
+    let white_start = 1000 + cfg.seed_offset;
+    let gold_start = 2000 + cfg.seed_offset;
     let white = run_suite(
-        &mut policy,
+        &mut policies,
         "White",
         1,
-        1000..1000 + cfg.n_white,
+        white_start..white_start + cfg.n_white,
         cfg.unlock_mode,
         opts,
     );
     let gold = run_suite(
-        &mut policy,
+        &mut policies,
         "Gold",
         8,
-        2000..2000 + cfg.n_gold,
+        gold_start..gold_start + cfg.n_gold,
         cfg.unlock_mode,
         opts,
     );
+    let wall_secs = t_all.elapsed().as_secs_f64();
 
     println!(
-        "=== Paired Fixed-Seed Benchmark [{mode_label}, unlocks={unlock_label}] ({:.1}s) ===",
-        t_all.elapsed().as_secs_f64()
+        "=== Paired Fixed-Seed Benchmark [{mode_label}, unlocks={unlock_label}, offset={}, workers={}] ({:.1}s) ===",
+        cfg.seed_offset,
+        n_policies,
+        wall_secs
     );
     for s in [&white, &gold] {
         if s.games == 0 {
@@ -1108,6 +1345,22 @@ fn main() {
             s.exec_errors,
             s.step_caps,
         );
+    }
+
+    if let Some(ref out_path) = cfg.out_json {
+        if let Err(e) = write_json_report(
+            out_path,
+            &mode_label,
+            unlock_label,
+            cfg.seed_offset,
+            n_policies,
+            wall_secs,
+            &white,
+            &gold,
+        ) {
+            eprintln!("error writing JSON report: {e}");
+            std::process::exit(2);
+        }
     }
 
     if cfg.gate.is_any_set() {
@@ -1141,6 +1394,7 @@ mod tests {
             exec_errors: 0,
             step_caps: 0,
             move_joker_actions: 0,
+            seeds: Vec::new(),
         }
     }
 
@@ -1216,7 +1470,53 @@ mod tests {
         assert!(errs[0].contains("White WR"));
         assert!(errs[1].contains("Gold WR"));
         assert!(errs[2].contains("exec_errors"));
-        assert!(errs[3].contains("abstains"));
-        assert!(errs[4].contains("step_caps"));
+        assert_eq!(errs[3], "abstains 2 > max 0");
+        assert_eq!(errs[4], "step_caps 1 > max 0");
+    }
+
+    #[test]
+    fn parses_granular_search_and_parallel_cli_flags() {
+        let args: Vec<String> = [
+            "--white",
+            "0",
+            "--gold",
+            "512",
+            "--seed-offset",
+            "128",
+            "--workers",
+            "4",
+            "--with-solvers",
+            "--search-3a",
+            "--search-3b",
+            "--out-json",
+            "/tmp/bench.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let cfg = parse_cli_args(args).expect("parse granular args");
+        assert_eq!(cfg.n_white, 0);
+        assert_eq!(cfg.n_gold, 512);
+        assert_eq!(cfg.seed_offset, 128);
+        assert_eq!(cfg.workers, 4);
+        assert_eq!(cfg.out_json, Some(PathBuf::from("/tmp/bench.json")));
+        assert!(cfg.use_solvers);
+        assert!(!cfg.use_search);
+        assert!(cfg.use_search_two_hand);
+        assert!(cfg.use_search_tactician);
+        assert!(!cfg.use_search_shop_rerank);
+        assert_eq!(cfg.mode_label(), "with-solvers+3a+3b");
+
+        let cleared: Vec<String> = ["--search-3a", "--search-3c", "--no-search"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg_cleared = parse_cli_args(cleared).expect("parse cleared args");
+        assert_eq!(cfg_cleared.mode_label(), "with-solvers");
+        assert!(!cfg_cleared.advise_options().search_two_hand_enabled());
+        assert!(!cfg_cleared.advise_options().search_shop_rerank_enabled());
+
+        assert!(parse_cli_args(["--workers".into(), "0".into()]).is_err());
+        assert!(parse_cli_args(["--workers".into(), "17".into()]).is_err());
     }
 }

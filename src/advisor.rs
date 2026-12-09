@@ -30,12 +30,32 @@ use crate::onnx_policy::{
     OnnxPolicy, PolicyOutputs, MAX_TGT_STEPS, MOVE_WIDTH, PTR_WIDTH, TGT_HAND_CLASSES,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdviseOptions {
     /// Enable Phase 2 deterministic solvers (joker order, card order, `shortcut_clear` lethal).
     pub use_solvers: bool,
-    /// Enable Phase 3 leak-free, latency-bounded inference-time search.
+    /// Enable all Phase 3 leak-free, latency-bounded inference-time search stages (3A + 3B + 3C).
     pub use_search: bool,
+    /// Phase 3A: 2-hand visible-hand lethal search (`hands_left == 2`, zero deck peeking).
+    pub use_search_two_hand: bool,
+    /// Phase 3B: Final-hand crisis Tactician search (`hands_left == 1`, no 1-hand lethal).
+    pub use_search_tactician: bool,
+    /// Phase 3C: Shop 1-ply value-head reranking across top-K deterministic Shop actions.
+    pub use_search_shop_rerank: bool,
+}
+
+impl AdviseOptions {
+    pub fn search_two_hand_enabled(self) -> bool {
+        self.use_search || self.use_search_two_hand
+    }
+
+    pub fn search_tactician_enabled(self) -> bool {
+        self.use_search || self.use_search_tactician
+    }
+
+    pub fn search_shop_rerank_enabled(self) -> bool {
+        self.use_search || self.use_search_shop_rerank
+    }
 }
 
 impl Default for AdviseOptions {
@@ -43,6 +63,9 @@ impl Default for AdviseOptions {
         Self {
             use_solvers: true,
             use_search: false,
+            use_search_two_hand: false,
+            use_search_tactician: false,
+            use_search_shop_rerank: false,
         }
     }
 }
@@ -331,7 +354,7 @@ pub fn advise_with_options(
 ) -> Result<AdviceResult, String> {
     let t0 = Instant::now();
     let out = policy.infer(&bundle.tensors)?;
-    let mut res = if opts.use_search {
+    let mut res = if opts.search_shop_rerank_enabled() {
         let mut eval_fn = |t: &OnnxObsTensors| policy.infer(t).map(|o| o.value);
         decode_policy_outputs_with_value_eval(&out, bundle, top_k, 0.0, opts, Some(&mut eval_fn))?
     } else {
@@ -1120,7 +1143,7 @@ fn decode_policy_outputs_with_value_eval(
                         hand_name: Some(lethal_pv.hand.name().to_string()),
                         expected_chips: Some(lethal_pv.score),
                     });
-                } else if opts.use_search {
+                } else if opts.search_two_hand_enabled() {
                     // Phase 3A: Guaranteed 2-hand visible-hand lethal (zero deck peeking).
                     if let Some((two_pos, two_pv)) =
                         find_two_hand_visible_lethal(&bundle.env.game, &lethal_candidates)
@@ -1153,7 +1176,7 @@ fn decode_policy_outputs_with_value_eval(
     }
 
     // Phase 3B: Final-hand crisis Tactician search (`hands_left == 1`, no 1-hand lethal).
-    if opts.use_search
+    if opts.search_tactician_enabled()
         && solver_override.is_none()
         && bundle.phase == CoachPhase::Playing
         && matches!(
@@ -1185,7 +1208,7 @@ fn decode_policy_outputs_with_value_eval(
     });
 
     // Phase 3C: Shop 1-ply value-head reranking across top-K deterministic Shop actions.
-    if opts.use_search
+    if opts.search_shop_rerank_enabled()
         && solver_override.is_none()
         && bundle.phase == CoachPhase::Shop
     {
@@ -1731,7 +1754,7 @@ mod step_a_tests {
             &bundle,
             4,
             0.1,
-            AdviseOptions { use_solvers: false, use_search: false },
+            AdviseOptions { use_solvers: false, ..Default::default() },
         )
         .expect("decode");
         assert_eq!(
@@ -1782,7 +1805,7 @@ mod step_a_tests {
             &bundle,
             4,
             0.1,
-            AdviseOptions { use_solvers: false, use_search: false },
+            AdviseOptions { use_solvers: false, ..Default::default() },
         )
         .expect("decode");
         assert_eq!(
@@ -1841,7 +1864,7 @@ mod step_a_tests {
             &bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: false, use_search: false },
+            AdviseOptions { use_solvers: false, ..Default::default() },
         )
         .expect("decode pack aura");
         assert_eq!(res.recommendations[0].action_type, ACTION_PICK_PACK);
@@ -1892,7 +1915,7 @@ mod step_a_tests {
             &use_bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: true, use_search: false },
+            AdviseOptions { use_solvers: true, ..Default::default() },
         )
         .expect("decode use aura");
         assert_eq!(use_res.recommendations[0].action_type, ACTION_USE_CONSUMABLE);
@@ -1946,7 +1969,7 @@ mod step_a_tests {
             &bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: true, use_search: false },
+            AdviseOptions { use_solvers: true, ..Default::default() },
         )
         .expect("decode cons");
         assert_eq!(
@@ -1965,7 +1988,7 @@ mod step_a_tests {
             &bundle,
             3,
             0.1,
-            AdviseOptions { use_solvers: true, use_search: false },
+            AdviseOptions { use_solvers: true, ..Default::default() },
         )
         .expect("decode play");
         assert_eq!(res_play.recommendations[0].action_type, ACTION_PLAY);
@@ -2032,6 +2055,7 @@ mod step_a_tests {
             AdviseOptions {
                 use_solvers: true,
                 use_search: true,
+                ..Default::default()
             },
         )
         .expect("decode phase3");
@@ -2094,6 +2118,7 @@ mod step_a_tests {
             AdviseOptions {
                 use_solvers: true,
                 use_search: true,
+                ..Default::default()
             },
             Some(&mut eval_fn),
         )
@@ -2105,5 +2130,59 @@ mod step_a_tests {
             Some(1),
             "Shop 1-ply value reranking should promote slot 1 (val 0.85 > 0.40 + 0.03)"
         );
+
+        // Verify granular 3C flag works without `use_search`, and 3A-only does not trigger 3C.
+        let mut call_idx_3c = 0usize;
+        let mut eval_fn_3c = |_t: &OnnxObsTensors| -> Result<f32, String> {
+            let v = mock_vals.get(call_idx_3c).copied().unwrap_or(0.0);
+            call_idx_3c += 1;
+            Ok(v)
+        };
+        let res_3c = decode_policy_outputs_with_value_eval(
+            &out,
+            &bundle,
+            4,
+            0.1,
+            AdviseOptions {
+                use_solvers: true,
+                use_search_shop_rerank: true,
+                ..Default::default()
+            },
+            Some(&mut eval_fn_3c),
+        )
+        .expect("decode shop rerank 3c");
+        assert_eq!(res_3c.recommendations[0].slot, Some(1));
+
+        let mut call_idx_3a = 0usize;
+        let mut eval_fn_3a = |_t: &OnnxObsTensors| -> Result<f32, String> {
+            let v = mock_vals.get(call_idx_3a).copied().unwrap_or(0.0);
+            call_idx_3a += 1;
+            Ok(v)
+        };
+        let res_3a_only = decode_policy_outputs_with_value_eval(
+            &out,
+            &bundle,
+            4,
+            0.1,
+            AdviseOptions {
+                use_solvers: true,
+                use_search_two_hand: true,
+                ..Default::default()
+            },
+            Some(&mut eval_fn_3a),
+        )
+        .expect("decode shop rerank 3a only");
+        assert_eq!(res_3a_only.recommendations[0].slot, Some(0));
+        assert_eq!(call_idx_3a, 0, "3A-only must not invoke shop value-head eval");
+    }
+
+    #[test]
+    fn advise_options_default_keeps_search_disabled() {
+        let d = AdviseOptions::default();
+        assert!(d.use_solvers);
+        assert!(!d.use_search);
+        assert!(!d.search_two_hand_enabled());
+        assert!(!d.search_tactician_enabled());
+        assert!(!d.search_shop_rerank_enabled());
     }
 }
