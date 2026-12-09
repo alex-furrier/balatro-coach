@@ -853,6 +853,11 @@ fn main() {
     let mut n_gold: u32 = 32;
     let mut unlock_mode = UnlockMode::Random;
     let mut use_solvers = true;
+    let mut min_white_wr: Option<f64> = None;
+    let mut min_gold_wr: Option<f64> = None;
+    let mut max_exec_errors: Option<usize> = None;
+    let mut max_abstains: Option<usize> = None;
+    let mut max_loops: Option<usize> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -877,6 +882,46 @@ fn main() {
             }
             "--pure-policy" => use_solvers = false,
             "--with-solvers" => use_solvers = true,
+            "--min-white-wr" => {
+                min_white_wr = Some(
+                    args.next()
+                        .expect("--min-white-wr requires a percentage")
+                        .parse()
+                        .expect("valid f64"),
+                );
+            }
+            "--min-gold-wr" => {
+                min_gold_wr = Some(
+                    args.next()
+                        .expect("--min-gold-wr requires a percentage")
+                        .parse()
+                        .expect("valid f64"),
+                );
+            }
+            "--max-exec-errors" => {
+                max_exec_errors = Some(
+                    args.next()
+                        .expect("--max-exec-errors requires a count")
+                        .parse()
+                        .expect("valid usize"),
+                );
+            }
+            "--max-abstains" => {
+                max_abstains = Some(
+                    args.next()
+                        .expect("--max-abstains requires a count")
+                        .parse()
+                        .expect("valid usize"),
+                );
+            }
+            "--max-loops" => {
+                max_loops = Some(
+                    args.next()
+                        .expect("--max-loops requires a count")
+                        .parse()
+                        .expect("valid usize"),
+                );
+            }
             other if !other.starts_with("--") => {
                 model_path = PathBuf::from(other);
             }
@@ -903,8 +948,11 @@ fn main() {
         t_all.elapsed().as_secs_f64()
     );
     for s in [&white, &gold] {
-        let wr = 100.0 * (s.wins as f64) / (s.games.max(1) as f64);
-        let mean_ante = (s.ante_sum as f64) / (s.games.max(1) as f64);
+        if s.games == 0 {
+            continue;
+        }
+        let wr = 100.0 * (s.wins as f64) / (s.games as f64);
+        let mean_ante = (s.ante_sum as f64) / (s.games as f64);
         let mean_ms = s.decision_ms_sum / (s.decisions.max(1) as f64);
         println!(
             "{:<5} | WR: {:3}/{} ({:5.1}%) | mean ante: {:.2} | mean ms/dec: {:.2} | decs: {} | move_joker: {} | abstains: {} | exec_errs: {} | step_caps: {}",
@@ -920,5 +968,60 @@ fn main() {
             s.exec_errors,
             s.step_caps,
         );
+    }
+
+    let any_gate = min_white_wr.is_some()
+        || min_gold_wr.is_some()
+        || max_exec_errors.is_some()
+        || max_abstains.is_some()
+        || max_loops.is_some();
+
+    if any_gate {
+        let mut failures: Vec<String> = Vec::new();
+        if let Some(min_wr) = min_white_wr {
+            if white.games == 0 {
+                failures.push("--min-white-wr set but --white is 0".into());
+            } else {
+                let wr = 100.0 * (white.wins as f64) / (white.games as f64);
+                if wr + 1e-9 < min_wr {
+                    failures.push(format!("White WR {wr:.1}% < min {min_wr:.1}%"));
+                }
+            }
+        }
+        if let Some(min_wr) = min_gold_wr {
+            if gold.games == 0 {
+                failures.push("--min-gold-wr set but --gold is 0".into());
+            } else {
+                let wr = 100.0 * (gold.wins as f64) / (gold.games as f64);
+                if wr + 1e-9 < min_wr {
+                    failures.push(format!("Gold WR {wr:.1}% < min {min_wr:.1}%"));
+                }
+            }
+        }
+        let total_exec_errors = white.exec_errors + gold.exec_errors;
+        if let Some(max_err) = max_exec_errors {
+            if total_exec_errors > max_err {
+                failures.push(format!("exec_errors {total_exec_errors} > max {max_err}"));
+            }
+        }
+        let total_abstains = white.abstentions + gold.abstentions;
+        if let Some(max_abs) = max_abstains {
+            if total_abstains > max_abs {
+                failures.push(format!("abstains {total_abstains} > max {max_abs}"));
+            }
+        }
+        let total_loops = white.step_caps + gold.step_caps;
+        if let Some(max_l) = max_loops {
+            if total_loops > max_l {
+                failures.push(format!("loop/step_caps {total_loops} > max {max_l}"));
+            }
+        }
+        if !failures.is_empty() {
+            for f in &failures {
+                eprintln!("GATE FAIL: {f}");
+            }
+            std::process::exit(1);
+        }
+        println!("GATE PASS: all regression thresholds satisfied");
     }
 }

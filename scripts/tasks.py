@@ -16,7 +16,10 @@ def run(*command):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("task", choices=("setup", "run", "check", "build", "verify"))
+    parser.add_argument(
+        "task",
+        choices=("setup", "run", "check", "build", "verify", "bench-gate"),
+    )
     task = parser.parse_args().task
     if task == "setup":
         run("cargo", "fetch", "--locked")
@@ -28,6 +31,30 @@ def main():
         run("cargo", "test", "--workspace", "--locked")
     elif task == "build":
         run("cargo", "build", "--release", "--locked")
+    elif task == "bench-gate":
+        run("cargo", "build", "--release", "--locked", "--example", "bench_strength")
+        cmd = [
+            str(ROOT / "target" / "release" / "examples" / "bench_strength"),
+            "--white",
+            "32",
+            "--gold",
+            "0",
+            "--unlocks",
+            "random",
+            "--with-solvers",
+            "--min-white-wr",
+            "85",
+            "--max-exec-errors",
+            "0",
+            "--max-abstains",
+            "0",
+            "--max-loops",
+            "0",
+        ]
+        model = os.environ.get("BALATRO_COACH_MODEL")
+        if model:
+            cmd.extend(["--model", model])
+        run(*cmd)
     else:
         run("cargo", "build", "--release", "--locked")
         run(sys.executable, "scripts/verify.py")
