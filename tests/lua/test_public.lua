@@ -152,4 +152,19 @@ assert(pp_std and pp_std.phase=="Pack" and pp_std.pack_key=="p_standard_normal_2
 assert(#pp_std.pack_cards==1 and pp_std.pack_cards[1].key=="m_glass" and pp_std.pack_cards[1].seal=="Red" and pp_std.pack_cards[1].edition=="e_holo" and pp_std.pack_cards[1].id==12)
 assert(#pp_std.hand==0)
 
+-- Phase 1: j_caino caino_xmult extraction + shop playing card seal (v_illusion)
+g.STATE = g.STATES.SHOP
+g.jokers.cards = {
+  { config = { center = { key = "j_caino" } }, ability = { x_mult = 1, caino_xmult = 4 } },
+}
+g.shop_jokers = { cards = {
+  { config = { center = { key = "m_gold", set = "Enhanced" } }, cost = 1, seal = "Gold", base = { value = "Ace", suit = "Spades", id = 14 }, ability = {} },
+} }
+g.shop_vouchers = { cards = {} }
+g.shop_booster = { cards = {} }
+local pp_caino = P.snapshot(g)
+assert(pp_caino and pp_caino.phase == "Shop")
+assert(pp_caino.jokers[1].key == "j_caino" and pp_caino.jokers[1].x_mult == 4, "j_caino must extract caino_xmult")
+assert(pp_caino.shop_cards[1].key == "m_gold" and pp_caino.shop_cards[1].seal == "Gold", "shop playing card must include seal")
+
 print("public snapshots (Playing + Shop + BlindSelect + Pack) and conservative base score: PASS")

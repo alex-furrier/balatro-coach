@@ -194,10 +194,7 @@ pub fn detect_phase(payload: &Value) -> Result<CoachPhase, String> {
 pub fn build_from_public_json(payload: &Value) -> Result<CoachObsBundle, String> {
     let normalized = normalize_public_payload(payload);
     let phase = detect_phase(&normalized)?;
-    let config = EnvConfig {
-        obs_version: 5,
-        ..EnvConfig::default()
-    };
+    let config = EnvConfig::default().with_obs_version(5);
 
     let env = match phase {
         CoachPhase::Playing => {
@@ -223,7 +220,7 @@ pub fn build_from_public_json(payload: &Value) -> Result<CoachObsBundle, String>
     };
 
     let tensors = OnnxObsTensors::from(env.obs());
-    let masks = CoachMasks::from(&env.masks());
+    let masks = CoachMasks::from(&env.obs_masks());
 
     Ok(CoachObsBundle {
         phase,

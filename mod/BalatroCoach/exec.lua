@@ -62,6 +62,25 @@ local function highlight_hand(G, cards)
   for _, c in ipairs(cards) do G.hand:add_to_highlighted(c, true) end
 end
 
+local function swap_hand_slots(G, i, j)
+  local h = G and G.hand
+  local cards = h and h.cards
+  if type(cards) ~= "table" or i == j or not cards[i] or not cards[j] then return end
+  local xi = cards[i].T and type(cards[i].T.x) == "number" and cards[i].T.x or nil
+  local xj = cards[j].T and type(cards[j].T.x) == "number" and cards[j].T.x or nil
+  cards[i], cards[j] = cards[j], cards[i]
+  if xi ~= nil and cards[i].T then
+    cards[i].T.x = xi
+    if cards[i].VT then cards[i].VT.x = xi end
+  end
+  if xj ~= nil and cards[j].T then
+    cards[j].T.x = xj
+    if cards[j].VT then cards[j].VT.x = xj end
+  end
+  if type(h.set_ranks) == "function" then h:set_ranks() end
+  if type(h.align_cards) == "function" then h:align_cards() end
+end
+
 local function blind_on_deck(G)
   local g = G.GAME
   if not g then return nil end
@@ -163,7 +182,22 @@ local function plan_exec(G, choice, expected_phase)
       targets, terr = check_hand_slots(G, choice.target_slots)
       if not targets then return nil, terr end
     end
-    return function() highlight_hand(G, targets); fn({ config = { ref_table = card } }) end
+    local card_key = (card.config and card.config.center and card.config.center.key) or choice.item_key
+    local death_swap_dest, death_swap_src = nil, nil
+    if card_key == "c_death" and type(choice.target_slots) == "table" and #choice.target_slots == 2 then
+      -- target_slots = { dest, source }: Death copies the RIGHTMOST card onto the LEFTMOST.
+      local dest_idx, src_idx = choice.target_slots[1], choice.target_slots[2]
+      if src_idx < dest_idx then
+        death_swap_dest, death_swap_src = dest_idx, src_idx
+      end
+    end
+    return function()
+      if death_swap_dest and death_swap_src then
+        swap_hand_slots(G, death_swap_dest, death_swap_src)
+      end
+      highlight_hand(G, targets)
+      fn({ config = { ref_table = card } })
+    end
   end
   if act == "Sell Joker" or act == "Sell Consumable" then
     if phase ~= "Playing" and phase ~= "Shop" and phase ~= "BlindSelect" and phase ~= "Pack" then
@@ -216,6 +250,20 @@ local function plan_exec(G, choice, expected_phase)
       if type(jokers.set_ranks) == "function" then jokers:set_ranks() end
       if type(jokers.align_cards) == "function" then jokers:align_cards() end
     end
+  end
+  if act == "Reach" then
+    if phase ~= "Playing" then return nil, "Reach requires Playing" end
+    local h = G.hand
+    if not h or type(h.cards) ~= "table" then return nil, "G.hand unavailable" end
+    local cards = h.cards
+    local from_idx = choice.from_index or choice.slot
+    local to_idx = choice.to_index or choice.target_slot
+    if not is_pos_int(from_idx) then return nil, "invalid Reach from_index" end
+    if not is_pos_int(to_idx) then return nil, "invalid Reach to_index" end
+    if from_idx > #cards then return nil, "Reach from_index out of range: " .. tostring(from_idx) end
+    if to_idx > #cards then return nil, "Reach to_index out of range: " .. tostring(to_idx) end
+    if from_idx == to_idx then return nil, "Reach from_index equals to_index" end
+    return function() swap_hand_slots(G, from_idx, to_idx) end
   end
   if act == "Buy" or act == "Buy & Use" or act == "Buy Voucher" or act == "Open Pack" then
     if phase ~= "Shop" then return nil, act .. " requires Shop" end
@@ -273,6 +321,7 @@ E.SUPPORTED_ACTIONS = {
   "Sell Joker",
   "Sell Consumable",
   "Move Joker",
+  "Reach",
   "Buy",
   "Buy & Use",
   "Buy Voucher",

@@ -127,7 +127,7 @@ fn format_choice(phase: &str, rec: &Recommendation, p: &Value) -> Value {
     if let Some(s) = r.lua_slot {
         m.insert("slot".into(), json!(s));
     }
-    if rec.kind == "move_joker" {
+    if rec.kind == "move_joker" || rec.kind == "reach" {
         if let Some(from) = r.lua_slot {
             m.insert("from_index".into(), json!(from));
         }
@@ -230,6 +230,13 @@ fn resolve_action(rec: &Recommendation, p: &Value) -> ResolvedAction {
                 None => format!("Move {name}"),
             };
             mk("Move Joker", label, name, Some(slot + 1), key, None, None)
+        }
+        "reach" => {
+            let label = match rec.move_to {
+                Some(to) => format!("Swap hand #{} <-> #{}", slot + 1, to + 1),
+                None => format!("Swap hand #{}", slot + 1),
+            };
+            mk("Reach", label.clone(), label, Some(slot + 1), None, None, None)
         }
         _ => mk("Wait", rec.kind.clone(), rec.kind.clone(), None, None, None, None),
     }
