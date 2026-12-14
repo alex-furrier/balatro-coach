@@ -18,9 +18,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "task",
-        choices=("setup", "run", "check", "build", "verify", "bench-gate"),
+        choices=("setup", "run", "check", "build", "verify", "bench-gate", "gold-parity-gate"),
     )
-    task = parser.parse_args().task
+    args, extra = parser.parse_known_args()
+    task = args.task
     if task == "setup":
         run("cargo", "fetch", "--locked")
     elif task == "run":
@@ -53,6 +54,8 @@ def main():
         if model:
             cmd.extend(["--model", model])
         run(*cmd)
+    elif task == "gold-parity-gate":
+        run(sys.executable, "scripts/gold_parity_gate.py", *extra)
     else:
         run("cargo", "build", "--release", "--locked")
         run(sys.executable, "scripts/verify.py")

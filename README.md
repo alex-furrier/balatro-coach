@@ -94,6 +94,7 @@ If you want external file-bridge mode or terminal logging instead of in-process 
 - [AGENTS.md](AGENTS.md) — repository commands and local workflow skills
 - [SPEC.md](SPEC.md) — behavior contract
 - [PLAN.md](PLAN.md) — current work and proof notes
+- [docs/release-checklist.md](docs/release-checklist.md) — pre-release verification and Gold Stake retail lockstep parity gate
 - [LICENSE](LICENSE) & [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — licensing and third-party notices
 
 ## Attribution & License
