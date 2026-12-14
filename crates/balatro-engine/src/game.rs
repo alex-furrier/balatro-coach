@@ -1796,7 +1796,9 @@ impl Game {
     /// flag is already clear).
     fn blind_reset_refresh(&mut self) {
         self.refresh_calls = self.refresh_calls.wrapping_add(1);
-        if !crate::FIX_DEBUFF_REFRESH {
+        // After Blind:defeat (RoundEval), Lua has already run set_blind(nil)
+        // and cleared debuffs, while Rust keeps `self.blind` until cash_out.
+        if self.state == State::RoundEval || !crate::FIX_DEBUFF_REFRESH {
             return;
         }
         if self.blind.as_ref().is_some_and(|bl| bl.boss.is_some()) {
@@ -1826,7 +1828,7 @@ impl Game {
     /// `set_base` / `change_suit` / `set_ability` end in it (card.lua:143 /
     /// :365 / :561).
     fn blind_debuff_hand_cards(&mut self, idxs: Option<&[usize]>) {
-        if !crate::FIX_DEBUFF_REFRESH {
+        if self.state == State::RoundEval || !crate::FIX_DEBUFF_REFRESH {
             return;
         }
         let Some(b) = self.blind.as_ref().and_then(|bl| bl.boss.clone()) else {
@@ -5499,4 +5501,74 @@ fn pack_config(key: &str) -> (&'static str, usize, u32) {
         (_, _, true) => (5, 2),
     };
     (proto.kind, size, choose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for GOLD0001 #270-#274: after defeating The Plant, using a
+    /// consumable (e.g. Mercury) during `State::RoundEval` before `cash_out`
+    /// must not re-apply The Plant's face-card debuff to the deck or to cards
+    /// subsequently drawn in a shop Arcana pack.
+    #[test]
+    fn round_eval_consumable_does_not_redebuff_after_defeating_plant() {
+        let mut g = Game::new_run_deck_staked("PLANTRE1", None, Default::default(), 8, 0);
+        g.skip_blind(); // Small -> Big
+        g.skip_blind(); // Big -> Boss
+        g.boss = "bl_plant".to_string();
+        g.select_blind();
+
+        assert_eq!(g.state, State::SelectingHand);
+        assert_eq!(
+            g.blind
+                .as_ref()
+                .and_then(|bl| bl.boss.as_ref())
+                .map(|b| b.name),
+            Some("The Plant")
+        );
+        // While The Plant is active, every face card (J/Q/K) is debuffed.
+        let active_face_count = g
+            .deck
+            .cards
+            .iter()
+            .chain(g.hand.iter())
+            .filter(|c| (11..=13).contains(&c.id))
+            .inspect(|c| assert!(c.debuff, "face card should be debuffed during The Plant"))
+            .count();
+        assert_eq!(active_face_count, 12);
+
+        // Give Mercury and defeat The Plant.
+        g.debug_add_consumable("c_mercury");
+        g.blind.as_mut().unwrap().chips = 0.0;
+        let play_idx = g
+            .hand
+            .iter()
+            .position(|c| !(11..=13).contains(&c.id))
+            .unwrap_or(0);
+        g.play(vec![play_idx]);
+        assert_eq!(g.state, State::RoundEval);
+        assert!(
+            g.deck.cards.iter().all(|c| !c.debuff),
+            "Blind:defeat must clear all playing-card debuffs"
+        );
+
+        // Use Mercury during RoundEval before cash_out (triggers blind_reset_refresh).
+        assert!(g.use_consumable(0, vec![]));
+        assert_eq!(g.state, State::RoundEval);
+        assert!(
+            g.deck.cards.iter().all(|c| !c.debuff),
+            "using a consumable in RoundEval must not re-debuff face cards under defeated Plant"
+        );
+
+        // Cash out to shop and open a Jumbo Arcana Pack; drawn face cards must stay non-debuffed.
+        g.cash_out();
+        assert_eq!(g.state, State::Shop);
+        g.open_pack("p_arcana_jumbo_1");
+        assert_eq!(g.state, State::PackOpen);
+        assert!(
+            g.hand.iter().chain(g.deck.cards.iter()).all(|c| !c.debuff),
+            "cards drawn into Arcana pack hand after defeating The Plant must not be debuffed"
+        );
+    }
 }
