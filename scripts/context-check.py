@@ -1,6 +1,6 @@
 """Check generated context structure, without running documented commands.
 
-Scope: root context Markdown links, AGENTS command bullets and .agents Markdown. Links must
+Scope: root context, docs/*.md, .agents Markdown and AGENTS command bullets. Links must
 resolve inside this project; skill frontmatter is a small scalar-only contract.
 This is not a semantic analyzer, behavior verifier, or proof of skill use.
 """
@@ -98,6 +98,7 @@ def check() -> list[str]:
             for name in ("README.md", "SPEC.md", "PLAN.md")
             if (ROOT / name).is_file()
         ),
+        *sorted((ROOT / "docs").glob("*.md")),
         *sorted((ROOT / ".agents").rglob("*.md")),
     ]
     for path in documents:

@@ -1,6 +1,7 @@
-# balatro-coach behavior contract
+# Balatro Coach behavior
 
-The current slice is deliberately small. A nonempty trimmed name produces `Hello, NAME!`; blank names fail clearly. The Rust TUI instead exposes a counter with increment/decrement/reset/quit; its terminal adapter restores owned terminal state on normal and error exit. No user data is persisted. Replace this contract when implementing the brief rather than accumulating starter claims.
+The [mod](mod/BalatroCoach/main.lua) requests advice for a public game snapshot. Advice belongs to that snapshot. The HUD presents recommendations, and [autoplay](mod/BalatroCoach/exec.lua) checks available actions before execution. A stale or disabled control is not permission to act.
 
+For `ROUND_EVAL`, the [helper](src/main.rs) in `--once` mode and the [native API](src/ffi.rs) return `status: ok` with `top_move.kind: cash_out` without running the policy. Other decisions require weights. If observation building or advice fails, the [hint](src/hint.rs) reports `unsupported` rather than inventing a move.
 
-`python3 scripts/tasks.py check` owns fast checks. `cargo build --release --locked` creates actual output; `python3 scripts/verify.py` drives the shipped public journey, rejected input and cleanup. Tests, source inspection, real host/browser/PTY observations and unavailable routes are different evidence. Update the feature map and card with changed public behavior. Keep runtime/user state separate from disposable development output.
+The simulator and retail game are distinct. A completed simulation does not establish retail parity. The [release checklist](docs/release-checklist.md) defines the required comparisons and isolation rules.
