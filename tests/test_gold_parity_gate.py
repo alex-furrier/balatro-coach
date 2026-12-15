@@ -55,6 +55,52 @@ class GoldParityGateTests(unittest.TestCase):
             self.assertFalse(audit.won)
             self.assertEqual(audit.moves, 1)
 
+    def test_retail_requires_complete_comparisons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            for field in ("engine", "engine.chips", "real", "real.round.chips"):
+                with self.subTest(field=field):
+                    records = _clean_records()
+                    parent = records[1]
+                    *parts, key = field.split(".")
+                    for part in parts:
+                        parent = parent[part]
+                    del parent[key]
+                    if field == "engine":
+                        del records[0]["engine"]
+                    _write_trace(trace, records)
+                    audit = gate.audit_watch_jsonl(trace)
+                    self.assertIn(f"move 1: missing {field}", audit.failures)
+
+    def test_retail_rejects_identity_changes_without_explicit_seed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            for field in ("seed", "deck", "stake"):
+                with self.subTest(field=field):
+                    records = _clean_records()
+                    records[1]["real"][field] = "OTHER"
+                    _write_trace(trace, records)
+                    audit = gate.audit_watch_jsonl(trace)
+                    self.assertIn(f"move 1: {field} mismatch", " ".join(audit.failures))
+
+    def test_terminal_claim_is_not_play_or_a_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            _write_trace(trace, [{"real": {"seed": "GOLD0001", "stake": "GOLD", "deck": "RED"}, "end": "WON"}])
+            audit = gate.audit_watch_jsonl(trace)
+            self.assertIn("no executed moves", audit.failures)
+            self.assertIn("no chip comparisons", audit.failures)
+
+    def test_engine_only_trace_is_dry_run_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace.jsonl"
+            records = _clean_records()
+            for snapshot in records[:2]:
+                del snapshot["real"]
+            _write_trace(trace, records)
+            self.assertFalse(gate.audit_watch_jsonl(trace).passed)
+            self.assertTrue(gate.audit_watch_jsonl(trace, require_retail=False).passed)
+
     def test_state_drift_fails_gate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "GOLD0001.jsonl"

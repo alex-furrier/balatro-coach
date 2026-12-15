@@ -177,16 +177,8 @@ def audit_watch_jsonl(
     if require_retail and first_real is None:
         failures.append("trace has no retail Balatro snapshots (dry-run only)")
 
-    if first_real is not None:
-        got_stake = first_real.get("stake")
-        got_deck = first_real.get("deck")
-        got_seed = first_real.get("seed")
-        if expected_stake and got_stake != expected_stake:
-            failures.append(f"stake mismatch: expected {expected_stake}, got {got_stake}")
-        if expected_deck and got_deck != expected_deck:
-            failures.append(f"deck mismatch: expected {expected_deck}, got {got_deck}")
-        if expected_seed and got_seed != expected_seed:
-            failures.append(f"seed mismatch: expected {expected_seed}, got {got_seed}")
+    identity = {"seed": seed, "stake": expected_stake, "deck": expected_deck}
+    comparisons = 0
 
     chip_diffs: list[dict] = []
     state_drifts: list[dict] = []
@@ -196,7 +188,7 @@ def audit_watch_jsonl(
 
     for rec in records:
         move_no = int(rec.get("move", 0))
-        if "executed" in rec:
+        if rec.get("executed"):
             moves += 1
         if rec.get("real_error"):
             rejections.append({"move": move_no, "error": rec["real_error"]})
@@ -209,11 +201,36 @@ def audit_watch_jsonl(
 
         real_gs = rec.get("real")
         eng_gs = rec.get("engine")
-        if isinstance(real_gs, dict) and isinstance(eng_gs, dict):
-            r_chips = real_gs.get("round", {}).get("chips")
-            e_chips = eng_gs.get("chips")
-            if r_chips is not None and e_chips is not None and r_chips != e_chips:
-                chip_diffs.append({"move": move_no, "real": r_chips, "engine": e_chips})
+        if not any(key in rec for key in ("real", "engine", "executed")):
+            if "end" in rec or "move" not in rec:
+                continue  # Summaries and metadata carry no snapshots.
+        for snapshot in (real_gs, eng_gs):
+            if not require_retail or not isinstance(snapshot, dict):
+                continue
+            for key, expected in identity.items():
+                if (snapshot is first_real or key in snapshot) and snapshot.get(key) != expected:
+                    failures.append(f"move {move_no}: {key} mismatch: expected {expected}, got {snapshot.get(key)}")
+        if not isinstance(real_gs, dict) or not isinstance(eng_gs, dict):
+            if require_retail:
+                side = "real" if not isinstance(real_gs, dict) else "engine"
+                failures.append(f"move {move_no}: missing {side}")
+            continue
+        round_state = real_gs.get("round")
+        r_chips = round_state.get("chips") if isinstance(round_state, dict) else None
+        e_chips = eng_gs.get("chips")
+        if r_chips is None or e_chips is None:
+            if require_retail:
+                field = "real.round.chips" if r_chips is None else "engine.chips"
+                failures.append(f"move {move_no}: missing {field}")
+            continue
+        comparisons += 1
+        if r_chips != e_chips:
+            chip_diffs.append({"move": move_no, "real": r_chips, "engine": e_chips})
+
+    if require_retail and not comparisons:
+        failures.append("no chip comparisons")
+    if require_retail and not moves:
+        failures.append("no executed moves")
 
     last = records[-1]
     end = str(last.get("end", "incomplete"))
@@ -229,7 +246,9 @@ def audit_watch_jsonl(
     won = False
     if last_real is not None:
         ante = int(last_real.get("ante_num") or 0)
-        score = float(last_real.get("round", {}).get("chips") or 0.0)
+        last_round = last_real.get("round")
+        if isinstance(last_round, dict):
+            score = float(last_round.get("chips") or 0.0)
         # Vanilla Balatro sets won=true before the losing Ante 8 boss branch
         # (functions/state_events.lua:110-115); normalize GAME_OVER as a loss.
         won = bool(last_real.get("won")) and last_real.get("state") != "GAME_OVER"
