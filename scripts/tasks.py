@@ -29,7 +29,9 @@ def main():
     elif task == "check":
         run(sys.executable, "scripts/context-check.py")
         run("cargo", "clippy", "--workspace", "--all-targets", "--locked")
-        run("cargo", "test", "--workspace", "--all-targets", "--locked")
+        run("cargo", "test", "--workspace", "--locked")
+        run("cargo", "test", "--locked", "--example", "bench_strength")
+        run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py")
     elif task == "build":
         run("cargo", "build", "--release", "--locked")
     elif task == "bench-gate":
