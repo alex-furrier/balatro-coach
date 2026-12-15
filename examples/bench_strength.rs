@@ -30,8 +30,6 @@ use balatro_engine::hand_eval::HandType;
 use balatro_engine::item_gen::{self, center_set, GenCard};
 use serde_json::{json, Map, Value};
 
-const DEFAULT_MODEL_PATH: &str =
-    "/Users/alexfurrier/Library/Application Support/Balatro/Mods/BalatroCoach/native/balatro-coach-SP320M.onnx";
 const MAX_STEPS_PER_GAME: usize = 1200;
 const ACTION_REACH_CODE: usize = 18;
 
@@ -680,6 +678,7 @@ struct SeedResult {
     ante: u32,
     decisions: usize,
     decision_ms: f64,
+    steps: usize,
     abstentions: usize,
     exec_errors: usize,
     step_caps: usize,
@@ -728,6 +727,7 @@ fn run_single_seed(
         ante: 1,
         decisions: 0,
         decision_ms: 0.0,
+        steps: 0,
         abstentions: 0,
         exec_errors: 0,
         step_caps: 0,
@@ -737,11 +737,12 @@ fn run_single_seed(
     let mut capped = true;
     let mut consec_move_joker = 0usize;
     let mut tracker = JokerMoveTracker::default();
-    for _step in 0..MAX_STEPS_PER_GAME {
+    for step in 1..=MAX_STEPS_PER_GAME {
         if game.won || game.state == State::GameOver {
             capped = false;
             break;
         }
+        res.steps = step;
         if game.state == State::RoundEval {
             game.cash_out();
             tracker.reset();
@@ -958,6 +959,9 @@ fn run_suite(
         stats.decision_ms_sum += r.decision_ms;
         stats.abstentions += r.abstentions;
         stats.exec_errors += r.exec_errors;
+        if r.step_caps > 0 && stats.step_caps == 0 {
+            eprintln!("[{name} seed={} step={}] unfinished run: step cap", r.seed, r.steps);
+        }
         stats.step_caps += r.step_caps;
         stats.move_joker_actions += r.move_joker_actions;
     }
@@ -988,7 +992,7 @@ impl GateThresholds {
 
 #[derive(Debug, Clone)]
 struct CliArgs {
-    model_path: PathBuf,
+    model_path: Option<PathBuf>,
     n_white: u32,
     n_gold: u32,
     seed_offset: u32,
@@ -1065,7 +1069,7 @@ fn parse_wr_threshold(raw: &str) -> Result<f64, String> {
 fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let defaults = AdviseOptions::default();
     let mut cfg = CliArgs {
-        model_path: PathBuf::from(DEFAULT_MODEL_PATH),
+        model_path: None,
         n_white: 32,
         n_gold: 32,
         seed_offset: 0,
@@ -1084,8 +1088,11 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => {
-                cfg.model_path =
-                    PathBuf::from(args.next().ok_or("--model requires a path")?);
+                let path = args.next().ok_or("--model requires a path")?;
+                if path.is_empty() || path.starts_with("--") || cfg.model_path.is_some() {
+                    return Err("provide exactly one --model path".into());
+                }
+                cfg.model_path = Some(PathBuf::from(path));
             }
             "--white" => {
                 cfg.n_white = args
@@ -1182,9 +1189,6 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                     raw.parse()
                         .map_err(|e| format!("invalid --max-step-caps '{raw}': {e}"))?,
                 );
-            }
-            other if !other.starts_with("--") => {
-                cfg.model_path = PathBuf::from(other);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -1283,6 +1287,16 @@ fn main() {
         }
     };
 
+    let Some(model) = cfg.model_path.clone().or_else(|| {
+        std::env::var_os("BALATRO_COACH_MODEL").map(PathBuf::from)
+    }) else {
+        eprintln!("argument error: provide --model or set BALATRO_COACH_MODEL");
+        std::process::exit(2);
+    };
+    if !model.is_file() {
+        eprintln!("argument error: model not found: {}", model.display());
+        std::process::exit(2);
+    }
     let mode_label = cfg.mode_label();
     let unlock_label = match cfg.unlock_mode {
         UnlockMode::Fresh => "fresh",
@@ -1294,7 +1308,7 @@ fn main() {
     let max_suite_games = cfg.n_white.max(cfg.n_gold) as usize;
     let n_policies = cfg.workers.min(max_suite_games.max(1));
     let mut policies: Vec<OnnxPolicy> = (0..n_policies)
-        .map(|_| OnnxPolicy::load(&cfg.model_path).expect("load ONNX model"))
+        .map(|_| OnnxPolicy::load(&model).expect("load ONNX model"))
         .collect();
     let t_all = Instant::now();
 
@@ -1324,6 +1338,9 @@ fn main() {
         n_policies,
         wall_secs
     );
+    if gold.games > 0 && cfg.gate.min_gold_wr_pct.is_none() {
+        println!("Gold WR is observational (no --min-gold-wr floor).");
+    }
     for s in [&white, &gold] {
         if s.games == 0 {
             continue;
@@ -1411,6 +1428,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_extra_arguments_and_ambiguous_model_paths() {
+        assert!(parse_cli_args(["--ignored".into()]).is_err());
+        assert!(parse_cli_args(["--model".into(), "--with-solvers".into()]).is_err());
+        assert!(parse_cli_args(["--model".into(), "a.onnx".into(), "b.onnx".into()]).is_err());
+    }
+
+    #[test]
     fn parses_gate_and_search_cli_flags() {
         let args: Vec<String> = [
             "--white",
@@ -1445,6 +1469,25 @@ mod tests {
         assert_eq!(cfg.gate.max_exec_errors, Some(0));
         assert_eq!(cfg.gate.max_abstains, Some(0));
         assert_eq!(cfg.gate.max_step_caps, Some(0));
+    }
+
+    #[test]
+    fn release_gate_rejects_a_single_cap_without_imposing_a_gold_floor() {
+        let mut gate = GateThresholds {
+            min_white_wr_pct: Some(85.0),
+            max_exec_errors: Some(0),
+            max_abstains: Some(0),
+            max_step_caps: Some(0),
+            ..Default::default()
+        };
+        let white = dummy_stats("White", 32, 28);
+        let mut gold = dummy_stats("Gold", 64, 0);
+        assert_eq!(evaluate_gate(&gate, &white, &gold), Ok(()));
+        gold.step_caps = 1;
+        assert_eq!(evaluate_gate(&gate, &white, &gold).unwrap_err(), ["step_caps 1 > max 0"]);
+        gold.step_caps = 0;
+        gate.min_gold_wr_pct = Some(1.0);
+        assert!(evaluate_gate(&gate, &white, &gold).is_err());
     }
 
     #[test]

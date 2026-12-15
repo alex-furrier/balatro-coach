@@ -14,14 +14,37 @@ def run(*command):
     subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
+def bench_args(extra: list[str], env_model: str | None) -> list[str]:
+    parser = argparse.ArgumentParser(prog="tasks.py bench-gate", allow_abbrev=False)
+    parser.add_argument("--model", default=env_model)
+    parser.add_argument("--min-gold-wr")
+    opts = parser.parse_args(extra)
+    if not opts.model:
+        parser.error("provide --model or set BALATRO_COACH_MODEL")
+    model = Path(opts.model).expanduser().resolve()
+    if not model.is_file():
+        parser.error(f"model not found: {model}")
+    args = [
+        "--model", str(model), "--white", "32", "--gold", "64",
+        "--unlocks", "random", "--with-solvers", "--min-white-wr", "0.85",
+        "--max-exec-errors", "0", "--max-abstains", "0", "--max-step-caps", "0",
+    ]
+    if opts.min_gold_wr is not None:
+        args.extend(["--min-gold-wr", opts.min_gold_wr])
+    return args
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument(
         "task",
         choices=("setup", "run", "check", "build", "verify", "bench-gate", "gold-parity-gate"),
     )
-    args, extra = parser.parse_known_args()
-    task = args.task
+    parser.add_argument("extra", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    task, extra = args.task, args.extra
+    if extra and task not in ("bench-gate", "gold-parity-gate"):
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if task == "setup":
         run("cargo", "fetch", "--locked")
     elif task == "run":
@@ -35,27 +58,8 @@ def main():
     elif task == "build":
         run("cargo", "build", "--release", "--locked")
     elif task == "bench-gate":
-        run("cargo", "build", "--release", "--locked", "--example", "bench_strength")
-        cmd = [
-            str(ROOT / "target" / "release" / "examples" / "bench_strength"),
-            "--white",
-            "32",
-            "--gold",
-            "64",
-            "--unlocks",
-            "random",
-            "--with-solvers",
-            "--min-white-wr",
-            "0.85",
-            "--max-exec-errors",
-            "0",
-            "--max-abstains",
-            "0",
-        ]
-        model = os.environ.get("BALATRO_COACH_MODEL")
-        if model:
-            cmd.extend(["--model", model])
-        run(*cmd)
+        preset = bench_args(extra, os.environ.get("BALATRO_COACH_MODEL"))
+        run("cargo", "run", "--release", "--locked", "--example", "bench_strength", "--", *preset)
     elif task == "gold-parity-gate":
         run(sys.executable, "scripts/gold_parity_gate.py", *extra)
     else:

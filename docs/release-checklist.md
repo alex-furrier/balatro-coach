@@ -16,13 +16,13 @@ luajit tests/lua/test_ffi.lua
 
 ## 2. Offline Strength Regression Gate
 
-Verifies White/Gold Stake strength, zero execution errors, and zero policy abstains against the bundled or candidate ONNX model:
+Run against the candidate ONNX file. Supply `--model` or set `BALATRO_COACH_MODEL`:
 
 ```sh
-python3 scripts/tasks.py bench-gate
+python3 scripts/tasks.py bench-gate --model /path/to/candidate.onnx
 ```
 
-Set `BALATRO_COACH_MODEL=/path/to/candidate.onnx` to evaluate a new policy export before replacing the shipped weights.
+The [preset](../scripts/tasks.py) requires at least 28 wins in 32 White games and no execution errors, abstentions, or capped runs across both stakes. The [benchmark](../examples/bench_strength.rs) reports 64 Gold games. Gold win rate is observational unless you pass `--min-gold-wr` with a floor.
 
 ## 3. Live Coach HUD Autoplay E2E (Isolated Profile)
 
