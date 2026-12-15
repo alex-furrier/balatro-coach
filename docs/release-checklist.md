@@ -2,6 +2,8 @@
 
 Every Coach mod or policy-model release must pass all four gates below before tagging or publishing to GitHub Releases / Thunderstore.
 
+A tag push does not publish. After all four checks pass, dispatch [Release](../.github/workflows/release.yml) on the verified `v*` tag with `checklist_passed=true`. The workflow reruns [CI](../.github/workflows/ci.yml) and tests the staged Linux library with the verified weights before publication.
+
 ## 1. Static, Rust, and Lua Verification
 
 Run from the repository root:
