@@ -4,6 +4,8 @@ Standalone AI coach for Balatro powered by SP320M ONNX and Steamodded
 
 [README.md](README.md) owns first use. [SPEC.md](SPEC.md) owns behavior/invariants; [PLAN.md](PLAN.md) owns the current change and proof. Read nearest module guidance before editing a component.
 
+Track product ideas, feature requests, and future improvements as GitHub issues in [alex-furrier/balatro-coach](https://github.com/alex-furrier/balatro-coach/issues) with the `backlog` label.
+
 Commands from this root:
 
 - Setup: `cargo fetch --locked`
