@@ -110,6 +110,10 @@ local function joker_entry(c, dollars)
   elseif type(ab.extra) == "number" then
     extra = ab.extra
   end
+  local x_mult = type(ab.x_mult) == "number" and ab.x_mult or nil
+  if key == "j_caino" and type(ab.caino_xmult) == "number" then
+    x_mult = ab.caino_xmult
+  end
   return {
     key = key,
     edition = edition_key(c.edition),
@@ -123,7 +127,7 @@ local function joker_entry(c, dollars)
     mult = type(ab.mult) == "number" and ab.mult or nil,
     t_mult = type(ab.t_mult) == "number" and ab.t_mult or nil,
     t_chips = type(ab.t_chips) == "number" and ab.t_chips or nil,
-    x_mult = type(ab.x_mult) == "number" and ab.x_mult or nil,
+    x_mult = x_mult,
     chips = chips,
     extra = extra,
     hands_played_at_create = type(ab.hands_played_at_create) == "number" and ab.hands_played_at_create or nil,
@@ -159,6 +163,7 @@ local function shop_card_entry(c)
     entry.rank = base.value
     entry.suit = base.suit
     if type(base.id) == "number" then entry.id = base.id end
+    if type(c.seal) == "string" and #c.seal > 0 then entry.seal = c.seal end
   end
   if key == "j_todo_list" and type(ab.to_do_poker_hand) == "string" then
     entry.to_do_hand = ab.to_do_poker_hand
@@ -201,6 +206,7 @@ local function pack_card_entry(c)
     entry.rank = base.value
     entry.suit = base.suit
     if type(base.id) == "number" then entry.id = base.id end
+    if type(c.seal) == "string" and #c.seal > 0 then entry.seal = c.seal end
   end
   if key == "j_todo_list" and type(ab.to_do_poker_hand) == "string" then
     entry.to_do_hand = ab.to_do_poker_hand

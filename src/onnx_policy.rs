@@ -1,10 +1,25 @@
 //! Pure-Rust ONNX Runtime policy inference for `balatro-coach-SP320M.onnx`.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use balatro_coach_obs::tensors::{OnnxObsTensors, TensorData};
+use ort::environment::Environment;
 use ort::session::{Session, SessionInputValue};
 use ort::value::Tensor;
+
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+fn shared_ort_env() -> Result<&'static Environment, String> {
+    ORT_ENV
+        .get_or_init(|| {
+            ort::init()
+                .build()
+                .map_err(|e| format!("failed to initialize ONNX environment: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 pub const N_ACTION_TYPES: usize = 19;
 pub const N_SUBSETS: usize = 637;
@@ -35,10 +50,8 @@ pub struct PolicyOutputs {
 impl OnnxPolicy {
     /// Load an SP320M ONNX policy model on CPU with deterministic single-threaded execution.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let env = ort::init()
-            .build()
-            .map_err(|e| format!("failed to initialize ONNX environment: {e}"))?;
-        let mut builder = Session::builder(&env)
+        let env = shared_ort_env()?;
+        let mut builder = Session::builder(env)
             .map_err(|e| format!("failed to create ONNX session builder: {e}"))?
             .with_intra_threads(1)
             .map_err(|e| format!("failed to set intra_threads: {e}"))?

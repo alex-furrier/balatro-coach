@@ -882,7 +882,7 @@ fn parse_deck_id(deck: &str) -> Result<u8, String> {
 }
 
 pub fn playing_observation(p: PublicPlaying, config: EnvConfig) -> Result<EnvCore, String> {
-    if p.ante < 1 {
+    if p.ante < 0 {
         return Err(format!("invalid ante: {}", p.ante));
     }
     if !(1..=8).contains(&p.stake) {
@@ -1244,6 +1244,7 @@ pub struct PublicShopCard {
     pub key: String,
     pub cost: i64,
     pub edition: Option<String>,
+    pub seal: Option<String>,
     pub eternal: bool,
     pub perishable: bool,
     pub rental: bool,
@@ -1385,7 +1386,7 @@ impl Default for PublicShop {
 }
 
 pub fn shop_observation(p: PublicShop, config: EnvConfig) -> Result<EnvCore, String> {
-    if p.ante < 1 {
+    if p.ante < 0 {
         return Err(format!("invalid ante: {}", p.ante));
     }
     if !(1..=8).contains(&p.stake) {
@@ -1668,6 +1669,7 @@ fn build_shop_state(
             return Err(format!("negative shop card cost for {}", sc.key));
         }
         let ed = to_gen_edition(parse_edition(sc.edition.as_deref())?);
+        let _seal = parse_seal(sc.seal.as_deref())?;
         let cset = center_set(&sc.key);
         let is_playing = sc.key == "c_base" || cset == Some("Enhanced");
         let is_joker = cset == Some("Joker") && Joker::by_key(&sc.key).is_some();

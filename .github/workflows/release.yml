@@ -1,15 +1,13 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag label (e.g. v0.1.0)'
-        required: false
-        default: 'v0.1.0'
+      checklist_passed:
+        description: 'I verified the release checklist for this tag, including candidate strength, isolated HUD autoplay and Gold retail parity.'
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +18,11 @@ env:
   WEIGHTS_SHA256: 17edd0094d122bfcb71865cb5eb795c397fdf70bf19c1156c1f00c46cf15bbce
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: checks
     name: Build ${{ matrix.pkg_os }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -87,7 +89,8 @@ jobs:
 
   publish:
     name: Package Mod Zips & Publish Release
-    needs: build
+    needs: [checks, build]
+    if: inputs.checklist_passed && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,7 +109,7 @@ jobs:
 
       - name: Package self-contained OS mod zips, Thunderstore zip, and SHA256SUMS
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -135,8 +138,19 @@ jobs:
 
           (cd dist && sha256sum * > SHA256SUMS.txt)
 
+      - name: Exercise staged Linux library and verified weights
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y luajit
+          native="$PWD/stage/linux-x64/BalatroCoach/native"
+          export BALATRO_COACH_LIB="$native/libbalatro_coach.so"
+          export BALATRO_COACH_WEIGHTS="$native/balatro-coach-SP320M.onnx"
+          export LD_LIBRARY_PATH="$native:${LD_LIBRARY_PATH:-}"
+          test -s "$BALATRO_COACH_WEIGHTS"
+          test -r "$BALATRO_COACH_WEIGHTS"
+          luajit tests/lua/test_ffi.lua
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

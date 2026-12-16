@@ -441,6 +441,7 @@ do
     { action = "Sell Joker", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Sell Joker", slot = 1 } },
     { action = "Sell Consumable", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Sell Consumable", slot = 1 } },
     { action = "Move Joker", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Move Joker", from_index = 1, to_index = 3 } },
+    { action = "Reach", state = STATES.SELECTING_HAND, phase = "Playing", choice = { action = "Reach", from_index = 3, to_index = 1 } },
     { action = "Buy", state = STATES.SHOP, phase = "Shop", choice = { action = "Buy", slot = 1 } },
     { action = "Buy & Use", state = STATES.SHOP, phase = "Shop", choice = { action = "Buy & Use", slot = 2 } },
     { action = "Buy Voucher", state = STATES.SHOP, phase = "Shop", choice = { action = "Buy Voucher", slot = 1 } },
@@ -566,6 +567,65 @@ do
   local p_cyc, r_cyc = wd:on_attempt("sigA", true, nil, "Reroll", sk1)
   assert(p_cyc == true and r_cyc == "Auto paused: state cycle detected",
     "expected on_attempt to catch A->B->A cycle, got: " .. tostring(r_cyc))
+end
+
+-- Phase 1: c_death seats source (target_slots[2]) to the right of dest (target_slots[1]) before use_card
+do
+  local G, calls = make_G(STATES.SELECTING_HAND)
+  local c1 = { config = { center = { key = "c_base" } }, T = { x = 10 }, VT = { x = 10 }, id = "src_king" }
+  local c2 = { config = { center = { key = "c_base" } }, T = { x = 20 }, VT = { x = 20 }, id = "mid_card" }
+  local c3 = { config = { center = { key = "c_base" } }, T = { x = 30 }, VT = { x = 30 }, id = "dst_two" }
+  local ranked, aligned = 0, 0
+  G.hand.cards = { c1, c2, c3 }
+  G.hand.set_ranks = function() ranked = ranked + 1 end
+  G.hand.align_cards = function() aligned = aligned + 1 end
+  G.consumeables.cards = { { config = { center = { key = "c_death" } }, ability = {} } }
+  -- target_slots = { dest=3, source=1 }: source < dest, so exec must swap slots 3 and 1
+  local ok, err = E.execute(G, {
+    action = "Use Consumable",
+    slot = 1,
+    item_key = "c_death",
+    target_slots = { 3, 1 },
+  }, "Playing")
+  assert(ok, "c_death exec failed: " .. tostring(err))
+  assert(G.hand.cards[1].id == "dst_two" and G.hand.cards[3].id == "src_king",
+    "c_death must place source to the right of dest")
+  assert(G.hand.cards[1].T.x == 10 and G.hand.cards[3].T.x == 30,
+    "c_death swap must update T.x")
+  assert(ranked == 1 and aligned == 1, "c_death swap must call set_ranks and align_cards")
+  assert(#G.hand.highlighted == 2, "c_death must highlight both cards")
+end
+
+-- Phase 1: Reach swaps two hand cards in Playing phase
+do
+  local G = make_G(STATES.SELECTING_HAND)
+  local cards = {}
+  for i = 1, 11 do
+    cards[i] = { config = { center = { key = "c_base" } }, T = { x = i * 10 }, VT = { x = i * 10 }, tag = i }
+  end
+  G.hand.cards = cards
+  local ok, err = E.execute(G, { action = "Reach", from_index = 11, to_index = 2 }, "Playing")
+  assert(ok, "Reach exec failed: " .. tostring(err))
+  assert(G.hand.cards[2].tag == 11 and G.hand.cards[11].tag == 2, "Reach must swap hand cards")
+  assert(G.hand.cards[2].T.x == 20 and G.hand.cards[11].T.x == 110, "Reach must preserve slot T.x")
+end
+
+-- Phase 2: Play with non-ascending slots rearranges played cards in G.hand.cards left-to-right before playing
+do
+  local G = make_G(STATES.SELECTING_HAND)
+  local c1 = { config = { center = { key = "c_base" } }, T = { x = 10 }, VT = { x = 10 }, tag = "five" }
+  local c2 = { config = { center = { key = "c_base" } }, T = { x = 20 }, VT = { x = 20 }, tag = "mid" }
+  local c3 = { config = { center = { key = "c_base" } }, T = { x = 30 }, VT = { x = 30 }, tag = "king" }
+  local ranked, aligned = 0, 0
+  G.hand.cards = { c1, c2, c3 }
+  G.hand.set_ranks = function() ranked = ranked + 1 end
+  G.hand.align_cards = function() aligned = aligned + 1 end
+  local ok, err = E.execute(G, { action = "Play", slots = { 3, 1 } }, "Playing")
+  assert(ok, "reordered Play exec failed: " .. tostring(err))
+  assert(G.hand.cards[1].tag == "king" and G.hand.cards[2].tag == "mid" and G.hand.cards[3].tag == "five",
+    "Play must rearrange played cards into optimal left-to-right order")
+  assert(G.hand.cards[1].T.x == 10 and G.hand.cards[3].T.x == 30, "Play rearrange must preserve slot T.x")
+  assert(ranked == 1 and aligned == 1, "Play rearrange must call set_ranks and align_cards")
 end
 
 print("test_exec.lua: ALL PASSED")

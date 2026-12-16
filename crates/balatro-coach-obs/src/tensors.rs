@@ -3,9 +3,11 @@
 use crate::core::{Masks, Obs};
 use crate::spec::{
     CONS_X5, DECK_AUX, DECK_REMAINING, F_CARD, F_CE, F_CONS, F_JOKER, F_JOKER_X, F_SHOP, F_SHOP_X,
-    F_SUB_PLAY, GLOBAL_IDS_LEN, GLOBAL_LEN, G_PV_LEN, G_R5_LEN, G_X_LEN, HAND_WINDOW, MAX_CONS,
-    MAX_DECK_MODS, MAX_HAND, MAX_JOKERS, MAX_PACK, N_ACTION_TYPES, N_SHOP, N_SUB, R5T_ROWS,
-    X5_ID_LEN, X5_LEN,
+    F_SUB_PLAY, GLOBAL_IDS_LEN, GLOBAL_LEN, G_PV_LEN, G_R5_LEN, G_X_LEN, HAND_WINDOW, HAND_X5,
+    JOK_X5, MAX_CONS, MAX_CONS_R5, MAX_DECK_MODS, MAX_HAND, MAX_HAND_R5, MAX_JOKERS,
+    MAX_JOKERS_R5, MAX_PACK, MX5_CARD, MX5_CONS_SELL, MX5_CONS_USE, MX5_FORCED, MX5_JOKER_MOVE,
+    MX5_JOKER_SELL, MX5_SHOP_BUY, N_ACTION_TYPES, N_SHOP, N_SUB, R5T_ROWS, VOUCH_X5, X5_ID_LEN,
+    X5_LEN,
 };
 use crate::subsets;
 
@@ -57,6 +59,7 @@ pub const ACTION_SKIP_PACK: usize = crate::spec::A_SKIP_PACK;
 pub const ACTION_CASH_OUT: usize = crate::spec::A_CASH_OUT;
 pub const ACTION_NEXT_ROUND: usize = crate::spec::A_END_SHOP;
 pub const ACTION_REROLL_BOSS: usize = crate::spec::A_REROLL_BOSS;
+pub const ACTION_REACH: usize = crate::spec::A_REACH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorDtype {
@@ -506,5 +509,86 @@ impl CoachMasks {
         tm[ACTION_PLAY] &= self.play_mask.iter().any(|&v| v);
         tm[ACTION_DISCARD] &= self.discard_mask.iter().any(|&v| v);
         tm
+    }
+
+    /// Full obs-v5 hand card mask (`MAX_HAND + HAND_X5 = 32`).
+    pub fn full_card_mask(&self) -> [bool; MAX_HAND_R5] {
+        let mut out = [false; MAX_HAND_R5];
+        out[..MAX_HAND].copy_from_slice(&self.card_mask);
+        if self.mask_x5.len() >= MX5_CARD + HAND_X5 {
+            out[MAX_HAND..].copy_from_slice(&self.mask_x5[MX5_CARD..MX5_CARD + HAND_X5]);
+        }
+        out
+    }
+
+    /// Full obs-v5 forced hand card mask (`MAX_HAND + HAND_X5 = 32`).
+    pub fn full_card_forced_mask(&self) -> [bool; MAX_HAND_R5] {
+        let mut out = [false; MAX_HAND_R5];
+        out[..MAX_HAND].copy_from_slice(&self.card_forced_mask);
+        if self.mask_x5.len() >= MX5_FORCED + HAND_X5 {
+            out[MAX_HAND..].copy_from_slice(&self.mask_x5[MX5_FORCED..MX5_FORCED + HAND_X5]);
+        }
+        out
+    }
+
+    /// Full obs-v5 joker sell mask (`MAX_JOKERS + JOK_X5 = 24`).
+    pub fn full_joker_mask(&self) -> [bool; MAX_JOKERS_R5] {
+        let mut out = [false; MAX_JOKERS_R5];
+        out[..MAX_JOKERS].copy_from_slice(&self.joker_mask);
+        if self.mask_x5.len() >= MX5_JOKER_SELL + JOK_X5 {
+            out[MAX_JOKERS..].copy_from_slice(&self.mask_x5[MX5_JOKER_SELL..MX5_JOKER_SELL + JOK_X5]);
+        }
+        out
+    }
+
+    /// Full obs-v5 joker move mask (`MAX_JOKERS + JOK_X5 = 24`).
+    pub fn full_joker_move_mask(&self) -> [bool; MAX_JOKERS_R5] {
+        let mut out = [false; MAX_JOKERS_R5];
+        out[..MAX_JOKERS].copy_from_slice(&self.joker_move_mask);
+        if self.mask_x5.len() >= MX5_JOKER_MOVE + JOK_X5 {
+            out[MAX_JOKERS..].copy_from_slice(&self.mask_x5[MX5_JOKER_MOVE..MX5_JOKER_MOVE + JOK_X5]);
+        }
+        out
+    }
+
+    /// Full obs-v5 consumable sell mask (`MAX_CONS + CONS_X5 = 16`).
+    pub fn full_consumable_sell_mask(&self) -> [bool; MAX_CONS_R5] {
+        let mut out = [false; MAX_CONS_R5];
+        out[..MAX_CONS].copy_from_slice(&self.consumable_sell_mask);
+        if self.mask_x5.len() >= MX5_CONS_SELL + CONS_X5 {
+            out[MAX_CONS..].copy_from_slice(&self.mask_x5[MX5_CONS_SELL..MX5_CONS_SELL + CONS_X5]);
+        }
+        out
+    }
+
+    /// Full obs-v5 consumable use mask (`MAX_CONS + CONS_X5 = 16`).
+    pub fn full_consumable_use_mask(&self) -> [bool; MAX_CONS_R5] {
+        let mut out = [false; MAX_CONS_R5];
+        out[..MAX_CONS].copy_from_slice(&self.consumable_use_mask);
+        if self.mask_x5.len() >= MX5_CONS_USE + CONS_X5 {
+            out[MAX_CONS..].copy_from_slice(&self.mask_x5[MX5_CONS_USE..MX5_CONS_USE + CONS_X5]);
+        }
+        out
+    }
+
+    /// Full obs-v5 shop buy mask (`N_SHOP + VOUCH_X5 = 15`).
+    pub fn full_shop_mask(&self) -> [bool; N_SHOP + VOUCH_X5] {
+        let mut out = [false; N_SHOP + VOUCH_X5];
+        out[..N_SHOP].copy_from_slice(&self.shop_mask);
+        if self.mask_x5.len() >= MX5_SHOP_BUY + VOUCH_X5 {
+            out[N_SHOP..].copy_from_slice(&self.mask_x5[MX5_SHOP_BUY..MX5_SHOP_BUY + VOUCH_X5]);
+        }
+        out
+    }
+
+    /// Target bounds for consumable `slot` across both base (`0..4`) and `x5` (`4..16`) slots.
+    pub fn full_use_target_bounds(&self, slot: usize) -> [i32; 2] {
+        if slot < MAX_CONS {
+            self.use_target_bounds[slot]
+        } else if slot < MAX_CONS_R5 {
+            self.use_target_bounds_x5[slot - MAX_CONS]
+        } else {
+            [0, 0]
+        }
     }
 }
